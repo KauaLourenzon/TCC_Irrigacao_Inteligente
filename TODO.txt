@@ -1,0 +1,58 @@
+TODO - Irrigacao Inteligente
+============================
+
+BACKEND E TELEMETRIA
+--------------------
+[ ] Criar uma Supabase Edge Function ou API segura para receber telemetria do ESP32.
+[ ] Configurar o ESP32 para enviar leituras diretamente ao backend.
+[ ] Enviar eventos de inicio e finalizacao de irrigacao ao backend.
+[ ] Associar cada ESP32 a um token exclusivo de dispositivo.
+[ ] Validar o token do dispositivo no backend antes de aceitar dados.
+[ ] Usar HTTPS na comunicacao entre ESP32 e backend.
+
+FUNCIONAMENTO OFFLINE
+---------------------
+[ ] Criar uma fila local de telemetria no ESP32.
+[ ] Implementar a fila persistente usando LittleFS/SPIFFS, sem usar Preferences para cada leitura.
+[ ] Quando estiver sem conexao, salvar telemetria somente a cada 5 minutos.
+[ ] Gravar eventos imediatamente na fila persistente, mesmo sem conexao.
+[ ] Limitar o tamanho da fila e definir qual dado antigo sera descartado ao atingir o limite.
+[ ] Armazenar temporariamente leituras quando a internet estiver indisponivel.
+[ ] Reenviar automaticamente os dados pendentes depois da reconexao.
+[ ] Remover cada item da fila somente depois da confirmacao do backend.
+[ ] Evitar duplicidade de leituras e eventos durante a sincronizacao.
+[ ] Definir politica de limite e descarte para a fila local.
+
+APP FLUTTER
+-----------
+[ ] Fazer o historico consultar prioritariamente os dados enviados pelo ESP32 ao Supabase.
+[ ] Manter o polling local do ESP32 apenas para comandos e estado em tempo real.
+[ ] Implementar tratamento visual para dados atrasados ou dispositivo offline.
+[ ] Remover definitivamente os fallbacks simulados quando o fluxo real estiver validado.
+[ ] Revisar o uso do arquivo .env e documentar a configuracao das variaveis de build.
+
+NOTIFICACOES
+------------
+[ ] Testar notificacoes novas.
+[ ] Configurar Firebase Cloud Messaging ou outro provedor de push.
+[ ] Criar notificacoes push para eventos e alertas criticos gerados no backend.
+[ ] Persistir e associar o token de notificacao ao usuario/dispositivo.
+[ ] Evitar notificacoes duplicadas durante reenvios e reconexoes.
+
+FIRMWARE E HARDWARE
+-------------------
+[ ] Recompilar e reenviar o firmware depois de cada alteracao no arquivo .ino.
+[ ] Testar a boia fisica em situacoes de reservatorio com e sem agua.
+[ ] Substituir gradualmente os sensores simulados pelos sensores reais.
+[ ] Testar a programacao com diferentes valores de intervalo entre regas.
+[ ] Testar finalizacao por duracao e por umidade do solo.
+[ ] Validar a fila local e a recuperacao apos perda de Wi-Fi.
+
+VALIDACAO
+---------
+[ ] Testar com o aplicativo aberto.
+[ ] Testar com o aplicativo fechado.
+[ ] Testar com o celular fora da rede local.
+[ ] Testar com a internet interrompida e posteriormente restaurada.
+[ ] Confirmar que os dados aparecem corretamente no historico do Supabase.
+[ ] Confirmar que eventos e notificacoes nao sao duplicados.

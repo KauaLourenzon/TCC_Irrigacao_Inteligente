@@ -34,6 +34,8 @@ constexpr bool SIMULAR_SENSORES = true;
 constexpr uint8_t MAX_HORARIOS = 8;
 constexpr uint32_t INTERVALO_SENSORES_MS = 10000;
 constexpr uint32_t INTERVALO_NUVEM_MS = 30000;
+constexpr uint32_t INTERVALO_TENTATIVA_WIFI_MS = 15000;
+constexpr uint32_t INTERVALO_RESINCRONIZACAO_NTP_MS = 6UL * 60UL * 60UL * 1000UL;
 
 // Deixe vazio para operar somente pela rede local. Exemplo:
 // https://seu-backend.com/api
@@ -50,11 +52,20 @@ struct Horario {
   uint8_t minuto = 0;
   uint16_t duracao = 30;
   uint8_t valvula = 1;
+  bool finalizarPorUmidade = false;
+  float gatilhoUmidadeSolo = 35.0f;
+  float alvoUmidadeSolo = 50.0f;
 };
 
 struct Configuracao {
   Modo modo = Modo::Inteligente;
   uint16_t intervaloDias = 1;
+  bool finalizarPorUmidade = false;
+  float gatilhoUmidadeSolo = 35.0f;
+  float alvoUmidadeSolo = 50.0f;
+  bool manualDesativacaoAutomatica = true;
+  uint16_t manualDuracaoSegundos = 30;
+  uint16_t manualTempoSegurancaSegundos = 120;
   Horario horarios[MAX_HORARIOS];
 };
 
@@ -72,15 +83,28 @@ struct IrrigacaoAtiva {
   uint8_t valvula = 0;
   uint32_t inicio = 0;
   uint32_t duracao = 0;
+  bool manual = false;
+  bool desativacaoAutomatica = true;
+  bool finalizarPorUmidade = false;
+  float alvoUmidadeSolo = 50.0f;
 };
 
 Configuracao configuracao;
 Leituras leituras;
 IrrigacaoAtiva irrigacao;
 String ultimoEvento = "boot";
+uint32_t contadorEventos = 0;
+time_t ultimoEventoInicio = 0;
+uint32_t ultimoEventoDuracao = 0;
+uint8_t ultimoEventoValvula = 0;
 uint32_t ultimaLeitura = 0;
 uint32_t ultimoEnvio = 0;
-int ultimoHorarioExecutado = -1;
+uint32_t ultimoHorarioExecutado = 0;
+int32_t diaBaseProgramacao = -1;
+bool relogioSincronizado = false;
+bool wifiEstavaConectado = false;
+uint32_t ultimaTentativaWiFi = 0;
+uint32_t ultimaSincronizacaoNtp = 0;
 
 String modoTexto(Modo modo) {
   if (modo == Modo::Manual) return "manual";
@@ -115,6 +139,7 @@ void desligarAtuadores() {
 
 void registrarEvento(const String& evento) {
   ultimoEvento = evento;
+  contadorEventos++;
   Serial.println("[EVENTO] " + evento);
 }
 
@@ -122,8 +147,21 @@ bool valvulaValida(uint8_t valvula) {
   return valvula == 1 || valvula == 2;
 }
 
-bool iniciarIrrigacao(uint8_t valvula, uint32_t segundos, const String& origem) {
+bool iniciarIrrigacao(
+  uint8_t valvula,
+  uint32_t segundos,
+  const String& origem,
+  bool manual = false,
+  bool desativacaoAutomatica = true,
+  bool finalizarPorUmidade = false,
+  float alvoUmidadeSolo = 50.0f
+) {
   if (!valvulaValida(valvula)) return false;
+  // Tambem registra os metadados da tentativa bloqueada, para que o app
+  // consiga exibir o horario no historico mesmo sem agua.
+  ultimoEventoInicio = time(nullptr);
+  ultimoEventoDuracao = segundos;
+  ultimoEventoValvula = valvula;
   if (leituras.semAgua) {
     registrarEvento("irrigacao_bloqueada_sem_agua");
     return false;
@@ -132,7 +170,16 @@ bool iniciarIrrigacao(uint8_t valvula, uint32_t segundos, const String& origem) 
   desligarAtuadores();
   digitalWrite(valvula == 1 ? PIN_VALVULA_1 : PIN_VALVULA_2, RELE_LIGADO);
   digitalWrite(PIN_BOMBA, RELE_LIGADO);
-  irrigacao = {true, valvula, millis(), segundos * 1000UL};
+  irrigacao = {
+    true,
+    valvula,
+    millis(),
+    segundos * 1000UL,
+    manual,
+    desativacaoAutomatica,
+    finalizarPorUmidade,
+    alvoUmidadeSolo
+  };
   registrarEvento(origem + "_iniciada_valvula_" + String(valvula));
   return true;
 }
@@ -142,6 +189,21 @@ void finalizarIrrigacao(const String& motivo) {
   desligarAtuadores();
   irrigacao.ativa = false;
   registrarEvento("irrigacao_finalizada_" + motivo);
+}
+
+void cancelarIrrigacao(const String& motivo) {
+  if (!irrigacao.ativa) return;
+  desligarAtuadores();
+  irrigacao.ativa = false;
+  registrarEvento("irrigacao_cancelada_" + motivo);
+}
+
+void processarSegurancaReservatorio() {
+  // A boia e lida a cada ciclo para cortar a alimentacao imediatamente.
+  leituras.semAgua = digitalRead(PIN_BOIA) == BOIA_SEM_AGUA;
+  if (leituras.semAgua && irrigacao.ativa) {
+    cancelarIrrigacao("reservatorio_vazio");
+  }
 }
 
 void atualizarSensores() {
@@ -155,7 +217,8 @@ void atualizarSensores() {
     leituras.pressao = 1013.0f + sin(fase * 0.2f) * 4.0f;
     leituras.luminosidade = max(0.0f, 4200.0f + sin(fase * 1.4f) * 1800.0f);
     leituras.umidadeSolo = 52.0f + sin(fase * 0.35f) * 8.0f;
-    leituras.semAgua = false;
+    // A boia continua sendo lida fisicamente mesmo com os demais sensores simulados.
+    leituras.semAgua = digitalRead(PIN_BOIA) == BOIA_SEM_AGUA;
   } else {
     // Reservado para a leitura real dos sensores na proxima etapa.
     leituras.umidadeSolo = analogRead(PIN_SOLO) / 4095.0f * 100.0f;
@@ -167,6 +230,12 @@ void salvarConfiguracao() {
   JsonDocument documento;
   documento["modo"] = modoTexto(configuracao.modo);
   documento["intervalo_dias"] = configuracao.intervaloDias;
+  documento["finalizar_por_umidade"] = configuracao.finalizarPorUmidade;
+  documento["gatilho_umidade_solo"] = configuracao.gatilhoUmidadeSolo;
+  documento["alvo_umidade_solo"] = configuracao.alvoUmidadeSolo;
+  documento["manual_desativacao_automatica"] = configuracao.manualDesativacaoAutomatica;
+  documento["manual_duracao_segundos"] = configuracao.manualDuracaoSegundos;
+  documento["manual_tempo_seguranca_segundos"] = configuracao.manualTempoSegurancaSegundos;
   JsonArray horarios = documento["horarios"].to<JsonArray>();
   for (uint8_t i = 0; i < MAX_HORARIOS; i++) {
     JsonObject item = horarios.add<JsonObject>();
@@ -175,6 +244,9 @@ void salvarConfiguracao() {
     item["minuto"] = configuracao.horarios[i].minuto;
     item["duracao"] = configuracao.horarios[i].duracao;
     item["valvula"] = configuracao.horarios[i].valvula;
+    item["finalizar_por_umidade"] = configuracao.horarios[i].finalizarPorUmidade;
+    item["gatilho_umidade_solo"] = configuracao.horarios[i].gatilhoUmidadeSolo;
+    item["alvo_umidade_solo"] = configuracao.horarios[i].alvoUmidadeSolo;
   }
   String texto;
   serializeJson(documento, texto);
@@ -188,6 +260,13 @@ void carregarConfiguracao() {
   if (deserializeJson(documento, texto)) return;
   configuracao.modo = textoModo(documento["modo"] | "inteligente");
   configuracao.intervaloDias = documento["intervalo_dias"] | 1;
+  configuracao.finalizarPorUmidade = documento["finalizar_por_umidade"] | false;
+  configuracao.gatilhoUmidadeSolo = documento["gatilho_umidade_solo"] | 35.0f;
+  configuracao.alvoUmidadeSolo = documento["alvo_umidade_solo"] | 50.0f;
+  configuracao.manualDesativacaoAutomatica = documento["manual_desativacao_automatica"] | true;
+  configuracao.manualDuracaoSegundos = documento["manual_duracao_segundos"] | 30;
+  configuracao.manualTempoSegurancaSegundos = documento["manual_tempo_seguranca_segundos"] | 120;
+  diaBaseProgramacao = preferences.getInt("dia_base_programacao", -1);
   JsonArray horarios = documento["horarios"].as<JsonArray>();
   uint8_t total = min((size_t)MAX_HORARIOS, horarios.size());
   for (uint8_t i = 0; i < total; i++) {
@@ -197,10 +276,13 @@ void carregarConfiguracao() {
     configuracao.horarios[i].minuto = item["minuto"] | 0;
     configuracao.horarios[i].duracao = item["duracao"] | 30;
     configuracao.horarios[i].valvula = item["valvula"] | 1;
+    configuracao.horarios[i].finalizarPorUmidade = item["finalizar_por_umidade"] | false;
+    configuracao.horarios[i].gatilhoUmidadeSolo = item["gatilho_umidade_solo"] | 35.0f;
+    configuracao.horarios[i].alvoUmidadeSolo = item["alvo_umidade_solo"] | 50.0f;
   }
 }
 
-void jsonLeituras(JsonDocument& documento) {
+void jsonLeituras(JsonObject documento) {
   documento["temperatura"] = leituras.temperatura;
   documento["umidade_ar"] = leituras.umidadeAr;
   documento["pressao"] = leituras.pressao;
@@ -213,6 +295,12 @@ void jsonLeituras(JsonDocument& documento) {
 void jsonConfiguracao(JsonDocument& documento) {
   documento["modo"] = modoTexto(configuracao.modo);
   documento["intervalo_dias"] = configuracao.intervaloDias;
+  documento["finalizar_por_umidade"] = configuracao.finalizarPorUmidade;
+  documento["gatilho_umidade_solo"] = configuracao.gatilhoUmidadeSolo;
+  documento["alvo_umidade_solo"] = configuracao.alvoUmidadeSolo;
+  documento["manual_desativacao_automatica"] = configuracao.manualDesativacaoAutomatica;
+  documento["manual_duracao_segundos"] = configuracao.manualDuracaoSegundos;
+  documento["manual_tempo_seguranca_segundos"] = configuracao.manualTempoSegurancaSegundos;
   JsonArray horarios = documento["horarios"].to<JsonArray>();
   for (uint8_t i = 0; i < MAX_HORARIOS; i++) {
     JsonObject item = horarios.add<JsonObject>();
@@ -222,6 +310,9 @@ void jsonConfiguracao(JsonDocument& documento) {
     item["minuto"] = configuracao.horarios[i].minuto;
     item["duracao"] = configuracao.horarios[i].duracao;
     item["valvula"] = configuracao.horarios[i].valvula;
+    item["finalizar_por_umidade"] = configuracao.horarios[i].finalizarPorUmidade;
+    item["gatilho_umidade_solo"] = configuracao.horarios[i].gatilhoUmidadeSolo;
+    item["alvo_umidade_solo"] = configuracao.horarios[i].alvoUmidadeSolo;
   }
 }
 
@@ -230,10 +321,16 @@ void rotaTelemetria() {
   documento["ok"] = true;
   documento["device_id"] = WiFi.macAddress();
   documento["plant_id"] = preferences.getString("plant_id", "");
+  documento["wifi_ssid"] = preferences.getString("ssid", "");
   jsonLeituras(documento["sensores"].to<JsonObject>());
   documento["irrigacao_ativa"] = irrigacao.ativa;
   documento["valvula_ativa"] = irrigacao.valvula;
+  documento["modo"] = modoTexto(configuracao.modo);
   documento["ultimo_evento"] = ultimoEvento;
+  documento["evento_id"] = contadorEventos;
+  documento["ultimo_evento_inicio"] = static_cast<long>(ultimoEventoInicio);
+  documento["ultimo_evento_duracao"] = ultimoEventoDuracao;
+  documento["ultimo_evento_valvula"] = ultimoEventoValvula;
   responderJson(200, documento);
 }
 
@@ -251,6 +348,15 @@ void rotaConfiguracao() {
   }
   if (documento["modo"].is<const char*>()) configuracao.modo = textoModo(documento["modo"]);
   configuracao.intervaloDias = documento["intervalo_dias"] | configuracao.intervaloDias;
+  configuracao.finalizarPorUmidade = documento["finalizar_por_umidade"] | configuracao.finalizarPorUmidade;
+  configuracao.gatilhoUmidadeSolo = documento["gatilho_umidade_solo"] | configuracao.gatilhoUmidadeSolo;
+  configuracao.alvoUmidadeSolo = documento["alvo_umidade_solo"] | configuracao.alvoUmidadeSolo;
+  configuracao.manualDesativacaoAutomatica =
+      documento["manual_desativacao_automatica"] | configuracao.manualDesativacaoAutomatica;
+  configuracao.manualDuracaoSegundos =
+      documento["manual_duracao_segundos"] | configuracao.manualDuracaoSegundos;
+  configuracao.manualTempoSegurancaSegundos =
+      documento["manual_tempo_seguranca_segundos"] | configuracao.manualTempoSegurancaSegundos;
   JsonArray horarios = documento["horarios"].as<JsonArray>();
   if (!horarios.isNull()) {
     uint8_t total = min((size_t)MAX_HORARIOS, horarios.size());
@@ -261,9 +367,22 @@ void rotaConfiguracao() {
       configuracao.horarios[i].minuto = item["minuto"] | 0;
       configuracao.horarios[i].duracao = item["duracao"] | 30;
       configuracao.horarios[i].valvula = item["valvula"] | 1;
+      configuracao.horarios[i].finalizarPorUmidade = item["finalizar_por_umidade"] | false;
+      configuracao.horarios[i].gatilhoUmidadeSolo = item["gatilho_umidade_solo"] | 35.0f;
+      configuracao.horarios[i].alvoUmidadeSolo = item["alvo_umidade_solo"] | 50.0f;
     }
   }
+  // Uma nova configuração pode alterar o horário ainda no mesmo dia.
+  // Portanto, o controle diário precisa ser reiniciado para que o horário
+  // recém-configurado não seja considerado já executado.
+  ultimoHorarioExecutado = 0;
+  time_t agora = time(nullptr);
+  if (agora >= 100000) {
+    diaBaseProgramacao = static_cast<int32_t>(agora / 86400);
+    preferences.putInt("dia_base_programacao", diaBaseProgramacao);
+  }
   salvarConfiguracao();
+  registrarEvento("configuracao_recebida");
   JsonDocument resposta;
   resposta["ok"] = true;
   responderJson(200, resposta);
@@ -282,8 +401,19 @@ void rotaComando() {
   }
   if (acao != "iniciar") { responderErro(400, "Acao deve ser iniciar ou parar"); return; }
   uint8_t valvula = documento["valvula"] | 1;
-  uint32_t duracao = documento["duracao_segundos"] | 30;
-  if (!iniciarIrrigacao(valvula, duracao, "manual")) {
+  uint32_t duracaoInformada = documento["duracao_segundos"] | 0;
+  bool desativacaoAutomatica = configuracao.manualDesativacaoAutomatica;
+  uint32_t duracao = desativacaoAutomatica
+      ? configuracao.manualDuracaoSegundos
+      : configuracao.manualTempoSegurancaSegundos;
+  if (duracaoInformada > 0) duracao = duracaoInformada;
+  if (!iniciarIrrigacao(
+        valvula,
+        duracao,
+        "manual",
+        true,
+        desativacaoAutomatica
+      )) {
     responderErro(409, leituras.semAgua ? "Sem agua no reservatorio" : "Nao foi possivel iniciar");
     return;
   }
@@ -333,8 +463,53 @@ bool conectarWiFiSalvo() {
   Serial.println();
   if (WiFi.status() != WL_CONNECTED) return false;
   Serial.println("Wi-Fi conectado: " + WiFi.localIP().toString());
-  configTime(-3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+  WiFi.setAutoReconnect(true);
   return true;
+}
+
+bool sincronizarRelogioNtp() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  Serial.println("Sincronizando relogio via NTP...");
+  configTime(-3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+  tm agora;
+  if (!getLocalTime(&agora, 10000)) {
+    Serial.println("Falha ao sincronizar o relogio via NTP");
+    return false;
+  }
+  relogioSincronizado = true;
+  ultimaSincronizacaoNtp = millis();
+  Serial.printf("Horario sincronizado: %02d/%02d/%04d %02d:%02d:%02d\n",
+                agora.tm_mday, agora.tm_mon + 1, agora.tm_year + 1900,
+                agora.tm_hour, agora.tm_min, agora.tm_sec);
+  return true;
+}
+
+void processarConexaoWiFi() {
+  const bool conectado = WiFi.status() == WL_CONNECTED;
+
+  if (conectado && !wifiEstavaConectado) {
+    wifiEstavaConectado = true;
+    Serial.println("Wi-Fi reconectado: " + WiFi.localIP().toString());
+    sincronizarRelogioNtp();
+  }
+
+  if (conectado) {
+    if (millis() - ultimaSincronizacaoNtp >= INTERVALO_RESINCRONIZACAO_NTP_MS) {
+      sincronizarRelogioNtp();
+    }
+    return;
+  }
+
+  if (wifiEstavaConectado) {
+    wifiEstavaConectado = false;
+    Serial.println("Wi-Fi desconectado. O relogio continuara contando ate a reconexao.");
+  }
+
+  String ssid = preferences.getString("ssid", "");
+  if (ssid.isEmpty() || millis() - ultimaTentativaWiFi < INTERVALO_TENTATIVA_WIFI_MS) return;
+  ultimaTentativaWiFi = millis();
+  Serial.println("Tentando reconectar ao Wi-Fi...");
+  WiFi.reconnect();
 }
 
 void iniciarMDNS() {
@@ -391,31 +566,60 @@ void configurarRotas() {
 bool horarioPodeExecutar(uint8_t indice, const tm& agora) {
   Horario& horario = configuracao.horarios[indice];
   if (!horario.habilitado || horario.hora != agora.tm_hour || horario.minuto != agora.tm_min) return false;
-  int identificador = agora.tm_yday * MAX_HORARIOS + indice;
+  const uint32_t diaAtual = static_cast<uint32_t>(time(nullptr) / 86400);
+  const uint32_t identificador = diaAtual * MAX_HORARIOS + indice;
   if (identificador == ultimoHorarioExecutado) return false;
+  // O horario e consumido na primeira tentativa, mesmo se a rega for
+  // bloqueada por falta de agua ou por outra condicao de seguranca.
   ultimoHorarioExecutado = identificador;
   return true;
 }
 
 void processarProgramacao() {
-  if (irrigacao.ativa || configuracao.modo == Modo::Manual) return;
+  if (irrigacao.ativa || configuracao.modo == Modo::Manual || !relogioSincronizado) return;
   time_t agoraUnix = time(nullptr);
   if (agoraUnix < 100000) return;
   tm agora;
   localtime_r(&agoraUnix, &agora);
+  const int32_t diaAtual = static_cast<int32_t>(agoraUnix / 86400);
+  if (diaBaseProgramacao < 0) {
+    diaBaseProgramacao = diaAtual;
+    preferences.putInt("dia_base_programacao", diaBaseProgramacao);
+  }
+  const uint16_t intervalo = max<uint16_t>(1, configuracao.intervaloDias);
+  if (diaAtual < diaBaseProgramacao ||
+      (diaAtual - diaBaseProgramacao) % intervalo != 0) return;
   for (uint8_t i = 0; i < MAX_HORARIOS; i++) {
     if (horarioPodeExecutar(i, agora)) {
       Horario& horario = configuracao.horarios[i];
-      iniciarIrrigacao(horario.valvula, horario.duracao,
-                       configuracao.modo == Modo::Inteligente ? "inteligente" : "programado");
-      break;
+      if (horario.finalizarPorUmidade &&
+          leituras.umidadeSolo > horario.gatilhoUmidadeSolo) continue;
+      if (iniciarIrrigacao(
+            horario.valvula,
+            horario.duracao,
+            configuracao.modo == Modo::Inteligente ? "inteligente" : "programado",
+            false,
+            true,
+            horario.finalizarPorUmidade,
+            horario.alvoUmidadeSolo)) {
+        break;
+      }
     }
   }
 }
 
 void processarIrrigacaoAtiva() {
-  if (irrigacao.ativa && millis() - irrigacao.inicio >= irrigacao.duracao) {
-    finalizarIrrigacao("tempo_encerrado");
+  if (irrigacao.ativa && !irrigacao.manual && irrigacao.finalizarPorUmidade &&
+      leituras.umidadeSolo >= irrigacao.alvoUmidadeSolo) {
+    finalizarIrrigacao("por_umidade");
+  } else if (irrigacao.ativa && millis() - irrigacao.inicio >= irrigacao.duracao) {
+    finalizarIrrigacao(
+      irrigacao.manual && !irrigacao.desativacaoAutomatica
+          ? "por_seguranca"
+          : !irrigacao.manual && irrigacao.finalizarPorUmidade
+          ? "por_seguranca_umidade"
+          : "tempo_encerrado"
+    );
   }
 }
 
@@ -455,7 +659,12 @@ void setup() {
 
   preferences.begin("irrigacao", false);
   carregarConfiguracao();
-  if (!conectarWiFiSalvo()) iniciarPontoDeAcesso();
+  if (conectarWiFiSalvo()) {
+    wifiEstavaConectado = true;
+    sincronizarRelogioNtp();
+  } else {
+    iniciarPontoDeAcesso();
+  }
   iniciarMDNS();
   configurarRotas();
   Serial.println("Firmware pronto. Sensores simulados: " + String(SIMULAR_SENSORES ? "SIM" : "NAO"));
@@ -463,7 +672,9 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  processarConexaoWiFi();
   atualizarSensores();
+  processarSegurancaReservatorio();
   processarIrrigacaoAtiva();
   processarProgramacao();
   enviarTelemetriaNuvem();

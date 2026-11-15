@@ -5,6 +5,7 @@ class PlantNotificationPreferences {
     this.irrigationCompleted = true,
     this.excessiveLight = true,
     this.excessiveLightLimit = 80,
+    this.insufficientLight = true,
     this.thermalStress = true,
     this.thermalMax = 30,
     this.drySoil = true,
@@ -18,6 +19,7 @@ class PlantNotificationPreferences {
   final bool irrigationCompleted;
   final bool excessiveLight;
   final double excessiveLightLimit;
+  final bool insufficientLight;
   final bool thermalStress;
   final double thermalMax;
   final bool drySoil;
@@ -32,6 +34,7 @@ class PlantNotificationPreferences {
         irrigationCompleted: row['irrigation_completed'] as bool? ?? true,
         excessiveLight: row['excessive_light'] as bool? ?? true,
         excessiveLightLimit: _number(row['excessive_light_limit'], 80),
+        insufficientLight: row['insufficient_light'] as bool? ?? true,
         thermalStress: row['thermal_stress'] as bool? ?? true,
         thermalMax: _number(row['thermal_max'], 30),
         drySoil: row['dry_soil'] as bool? ?? true,
@@ -47,6 +50,7 @@ class PlantNotificationPreferences {
     'irrigation_completed': irrigationCompleted,
     'excessive_light': excessiveLight,
     'excessive_light_limit': excessiveLightLimit,
+    'insufficient_light': insufficientLight,
     'thermal_stress': thermalStress,
     'thermal_max': thermalMax,
     'dry_soil': drySoil,

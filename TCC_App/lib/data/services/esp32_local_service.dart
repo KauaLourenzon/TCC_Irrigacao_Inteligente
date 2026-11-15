@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:dio/dio.dart';
+import 'package:flutter/services.dart';
 import 'package:multicast_dns/multicast_dns.dart';
 
 /// Cliente HTTP do ESP32 na rede local.
@@ -11,11 +14,43 @@ class Esp32LocalService {
   Esp32LocalService({Dio? client}) : _client = client ?? Dio();
 
   final Dio _client;
+  static const _nativeChannel = MethodChannel('irrigacao_inteligente/network');
+
+  Future<void> openWifiSettings() async {
+    await _nativeChannel.invokeMethod<void>('openWifiSettings');
+  }
+
+  /// Faz o processo Android usar a rede Wi-Fi ativa, mesmo quando os dados
+  /// moveis continuam ligados. Isso e necessario para acessar o AP do ESP32,
+  /// que normalmente nao oferece internet.
+  Future<bool> bindToWifiNetwork() async {
+    try {
+      return await _nativeChannel.invokeMethod<bool>('bindToWifi') ?? false;
+    } on PlatformException {
+      return false;
+    }
+  }
 
   /// Descobre o ESP32 que anuncia o servico HTTP via mDNS.
   /// Retorna uma URL como http://192.168.1.42:80 ou null quando nao encontra.
   Future<String?> discoverByMdns({Duration timeout = const Duration(seconds: 4)}) async {
-    final client = MDnsClient();
+    // O Android nao suporta reusePort no socket Dart. A biblioteca solicita
+    // true por padrao, o que gera erros no Logcat e pode impedir o mDNS.
+    final client = MDnsClient(
+      rawDatagramSocketFactory: (
+        host,
+        port, {
+        bool reuseAddress = true,
+        bool reusePort = true,
+        int ttl = 1,
+      }) => RawDatagramSocket.bind(
+        host,
+        port,
+        reuseAddress: reuseAddress,
+        reusePort: false,
+        ttl: ttl,
+      ),
+    );
     try {
       await client.start();
       final deadline = DateTime.now().add(timeout);

@@ -5,11 +5,17 @@ class ScheduleTimeInput {
     required this.timeOfDay,
     this.durationSeconds,
     this.valve = 'valve_2',
+    this.finishMode = 'duration',
+    this.soilTrigger = 35,
+    this.soilHumidityTarget = 50,
   });
 
   final String timeOfDay;
   final int? durationSeconds;
   final String valve;
+  final String finishMode;
+  final double soilTrigger;
+  final double soilHumidityTarget;
 }
 
 class SupabasePlantRecord {
@@ -20,6 +26,14 @@ class SupabasePlantRecord {
     required this.valve2Mode,
     required this.frequencyDays,
     required this.scheduleTimes,
+    this.finishMode = 'duration',
+    this.durationSeconds = 30,
+    this.soilTrigger = 35,
+    this.soilHumidityTarget = 50,
+    this.lightIdeal = 60,
+    this.manualAutomaticStop = true,
+    this.manualDuration = 30,
+    this.manualSafetyTime = 120,
   });
 
   final String id;
@@ -28,6 +42,14 @@ class SupabasePlantRecord {
   final String valve2Mode;
   final String frequencyDays;
   final List<ScheduleTimeInput> scheduleTimes;
+  final String finishMode;
+  final int durationSeconds;
+  final double soilTrigger;
+  final double soilHumidityTarget;
+  final double lightIdeal;
+  final bool manualAutomaticStop;
+  final double manualDuration;
+  final double manualSafetyTime;
 }
 
 class SupabasePlantStore {
@@ -42,17 +64,24 @@ class SupabasePlantStore {
         .order('created_at');
     final care = await client
         .from('plant_care_configs')
-        .select('plant_id, irrigation_mode, valve_2_mode');
+        .select(
+          'plant_id, irrigation_mode, valve_2_mode, manual_auto_stop, '
+          'manual_duration_seconds, manual_safety_seconds, light_min',
+        );
     final schedules = await client
         .from('irrigation_schedules')
-        .select('id, plant_id, frequency_days');
+        .select(
+          'id, plant_id, frequency_days, finish_mode, duration_seconds, '
+          'soil_humidity_target',
+        );
     final scheduleIds = [for (final row in schedules) row['id'] as String];
     final scheduleTimes = scheduleIds.isEmpty
         ? const <Map<String, dynamic>>[]
         : await client
               .from('irrigation_schedule_times')
               .select(
-                'schedule_id, time_of_day, duration_seconds, valve, sort_order',
+                'schedule_id, time_of_day, duration_seconds, valve, sort_order, '
+                'finish_mode, soil_trigger, soil_humidity_target',
               )
               .inFilter('schedule_id', scheduleIds)
               .order('sort_order');
@@ -63,6 +92,9 @@ class SupabasePlantStore {
           timeOfDay: row['time_of_day'] as String,
           durationSeconds: row['duration_seconds'] as int?,
           valve: row['valve'] as String? ?? 'valve_2',
+          finishMode: row['finish_mode'] as String? ?? 'duration',
+          soilTrigger: _number(row['soil_trigger'], 35),
+          soilHumidityTarget: _number(row['soil_humidity_target'], 50),
         ),
       );
     }
@@ -91,6 +123,36 @@ class SupabasePlantStore {
               timesBySchedule[scheduleByPlant[row['id'] as String]?['id']
                   as String?] ??
               const [],
+          finishMode:
+              scheduleByPlant[row['id'] as String]?['finish_mode'] as String? ??
+              'duration',
+          durationSeconds:
+              (scheduleByPlant[row['id'] as String]?['duration_seconds']
+                  as int?) ??
+              30,
+          soilTrigger: _number(
+            careByPlant[row['id'] as String]?['soil_trigger'],
+            35,
+          ),
+          lightIdeal: _number(
+            careByPlant[row['id'] as String]?['light_min'],
+            60,
+          ),
+          soilHumidityTarget: _number(
+            scheduleByPlant[row['id'] as String]?['soil_humidity_target'],
+            50,
+          ),
+          manualAutomaticStop:
+              careByPlant[row['id'] as String]?['manual_auto_stop'] as bool? ??
+              true,
+          manualDuration: _number(
+            careByPlant[row['id'] as String]?['manual_duration_seconds'],
+            30,
+          ),
+          manualSafetyTime: _number(
+            careByPlant[row['id'] as String]?['manual_safety_seconds'],
+            120,
+          ),
         ),
     ];
   }
@@ -104,8 +166,12 @@ class SupabasePlantStore {
     String finishMode = 'duration',
     int durationSeconds = 30,
     double soilTrigger = 35,
+    double lightIdeal = 60,
     double? soilHumidityTarget,
     List<ScheduleTimeInput> scheduleTimes = const [],
+    bool manualAutomaticStop = true,
+    int manualDuration = 30,
+    int manualSafetyTime = 120,
   }) async {
     final row = await client
         .from('plants')
@@ -125,8 +191,12 @@ class SupabasePlantStore {
       finishMode: finishMode,
       durationSeconds: durationSeconds,
       soilTrigger: soilTrigger,
+      lightIdeal: lightIdeal,
       soilHumidityTarget: soilHumidityTarget,
       scheduleTimes: scheduleTimes,
+      manualAutomaticStop: manualAutomaticStop,
+      manualDuration: manualDuration,
+      manualSafetyTime: manualSafetyTime,
     );
     return plantId;
   }
@@ -139,19 +209,29 @@ class SupabasePlantStore {
     String finishMode = 'duration',
     int durationSeconds = 30,
     double soilTrigger = 35,
+    double lightIdeal = 60,
     double? soilHumidityTarget,
     List<ScheduleTimeInput> scheduleTimes = const [],
+    bool manualAutomaticStop = true,
+    int manualDuration = 30,
+    int manualSafetyTime = 120,
   }) async {
     await client.from('plant_care_configs').upsert({
       'plant_id': plantId,
       'irrigation_mode': _databaseMode(mode),
       'valve_2_mode': _databaseValve(valve2Mode),
       'soil_trigger': soilTrigger,
+      'light_min': lightIdeal,
+      'manual_auto_stop': manualAutomaticStop,
+      'manual_duration_seconds': manualDuration,
+      'manual_safety_seconds': manualSafetyTime,
     }, onConflict: 'plant_id');
     final schedule = {
       'plant_id': plantId,
       'frequency_days': frequencyDays,
-      'times_per_day': 1,
+      'times_per_day': scheduleTimes.isEmpty
+          ? 1
+          : scheduleTimes.length.clamp(1, 6),
       'finish_mode': finishMode == 'Umidade' ? 'soil_humidity' : 'duration',
       'duration_seconds': finishMode == 'Umidade' ? null : durationSeconds,
       'soil_humidity_target': finishMode == 'Umidade'
@@ -191,6 +271,14 @@ class SupabasePlantStore {
             'time_of_day': scheduleTimes[index].timeOfDay,
             'duration_seconds': scheduleTimes[index].durationSeconds,
             'valve': scheduleTimes[index].valve,
+            'finish_mode': scheduleTimes[index].finishMode,
+            'soil_trigger': scheduleTimes[index].finishMode == 'soil_humidity'
+                ? scheduleTimes[index].soilTrigger
+                : null,
+            'soil_humidity_target':
+                scheduleTimes[index].finishMode == 'soil_humidity'
+                ? scheduleTimes[index].soilHumidityTarget
+                : null,
             'sort_order': index,
           },
       ]);
@@ -213,6 +301,9 @@ class SupabasePlantStore {
     'Programado' => 'scheduled',
     _ => 'intelligent',
   };
+
+  static double _number(Object? value, double fallback) =>
+      value is num ? value.toDouble() : fallback;
 
   static String _displayMode(Object? mode) => switch (mode) {
     'manual' => 'Manual',

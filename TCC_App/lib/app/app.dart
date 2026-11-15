@@ -15,8 +15,26 @@ class IrrigacaoInteligenteApp extends StatelessWidget {
     theme: AppTheme.light,
     home: Environment.isSupabaseConfigured
         ? const SupabaseAuthGate()
-        : const MockAppShell(),
+        : const SupabaseRequiredScreen(),
     debugShowCheckedModeBanner: false,
+  );
+}
+
+class SupabaseRequiredScreen extends StatelessWidget {
+  const SupabaseRequiredScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) => const Scaffold(
+    body: Center(
+      child: Padding(
+        padding: EdgeInsets.all(24),
+        child: Text(
+          'Este aplicativo exige uma conexão configurada com o Supabase.\n\n'
+          'Execute com SUPABASE_PUBLISHABLE_KEY usando --dart-define.',
+          textAlign: TextAlign.center,
+        ),
+      ),
+    ),
   );
 }
 
@@ -31,10 +49,7 @@ class SupabaseAuthGate extends StatelessWidget {
       builder: (context, snapshot) {
         final session = snapshot.data?.session ?? auth.currentSession;
         if (session == null) return const AuthScreen();
-        return MockAppShell(
-          useSupabase: true,
-          key: ValueKey(session.user.id),
-        );
+        return MockAppShell(useSupabase: true, key: ValueKey(session.user.id));
       },
     );
   }

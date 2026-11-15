@@ -39,6 +39,39 @@ class SupabaseHistoryStore {
 
   final SupabaseClient client;
 
+  Future<void> insertReading({
+    required String plantId,
+    required String deviceId,
+    required SensorReadingRecord reading,
+  }) async {
+    await client.from('sensor_readings').insert({
+      'plant_id': plantId,
+      'device_id': deviceId,
+      'soil_moisture': reading.soilMoisture,
+      'temperature': reading.temperature,
+      'air_humidity': reading.airHumidity,
+      'illuminance': reading.illuminance,
+      'recorded_at': reading.recordedAt.toUtc().toIso8601String(),
+    });
+  }
+
+  Future<void> insertEvent({
+    required String plantId,
+    required String deviceId,
+    required IrrigationEventRecord event,
+  }) async {
+    await client.from('irrigation_events').insert({
+      'plant_id': plantId,
+      'device_id': deviceId,
+      'valve': event.valve,
+      'mode': event.mode,
+      'started_at': event.startedAt.toUtc().toIso8601String(),
+      'duration_seconds': event.durationSeconds,
+      'status': event.status,
+      'cancellation_reason': event.cancellationReason,
+    });
+  }
+
   Future<List<SensorReadingRecord>> listReadings({
     required String plantId,
     required DateTime from,
@@ -86,6 +119,10 @@ class SupabaseHistoryStore {
           cancellationReason: row['cancellation_reason'] as String?,
         ),
     ];
+  }
+
+  Future<void> deleteEvents({required String plantId}) async {
+    await client.from('irrigation_events').delete().eq('plant_id', plantId);
   }
 
   static double? _toDouble(Object? value) =>

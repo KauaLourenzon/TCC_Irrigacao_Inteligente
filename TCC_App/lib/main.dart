@@ -9,13 +9,15 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await LocalNotificationService.initialize();
 
-  // Sem credenciais, o app permanece no modo simulado.
-  if (Environment.isSupabaseConfigured) {
-    await Supabase.initialize(
-      url: Environment.supabaseUrl,
-      publishableKey: Environment.supabasePublishableKey,
+  if (!Environment.isSupabaseConfigured) {
+    throw StateError(
+      'Supabase obrigatorio: informe SUPABASE_PUBLISHABLE_KEY ao executar o app.',
     );
   }
+  await Supabase.initialize(
+    url: Environment.supabaseUrl,
+    publishableKey: Environment.supabasePublishableKey,
+  );
 
   runApp(const IrrigacaoInteligenteApp());
 }
