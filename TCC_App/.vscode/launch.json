@@ -1,0 +1,15 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Irrigação Inteligente (Supabase)",
+      "type": "dart",
+      "request": "launch",
+      "program": "lib/main.dart",
+      "args": [
+        "--dart-define=SUPABASE_URL=https://tozjqzhuwluzzpnwwhys.supabase.co",
+        "--dart-define=SUPABASE_PUBLISHABLE_KEY=sb_publishable_dOdXjG555kb2ElBhznmyaQ_nDllfx22"
+      ]
+    }
+  ]
+}

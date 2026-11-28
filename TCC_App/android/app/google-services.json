@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "173335551390",
+    "project_id": "tccecoflow",
+    "storage_bucket": "tccecoflow.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:173335551390:android:226e6db9af1d85250c0a8f",
+        "android_client_info": {
+          "package_name": "com.tcc.irrigacao_inteligente"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCZ17CQ8JvZjW7zLmMVQaBTfCDF9Ked2-M"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
