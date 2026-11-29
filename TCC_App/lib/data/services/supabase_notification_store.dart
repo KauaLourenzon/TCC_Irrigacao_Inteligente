@@ -3,12 +3,13 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 class PlantNotificationPreferences {
   const PlantNotificationPreferences({
     this.irrigationCompleted = true,
-    this.excessiveLight = true,
+    this.excessiveLight = false,
     this.excessiveLightLimit = 80,
-    this.insufficientLight = true,
-    this.thermalStress = true,
+    this.insufficientLight = false,
+    this.insufficientLightLimit = 100,
+    this.thermalStress = false,
     this.thermalMax = 30,
-    this.drySoil = true,
+    this.drySoil = false,
     this.drySoilLimit = 35,
     this.dryAir = false,
     this.dryAirLimit = 35,
@@ -20,6 +21,7 @@ class PlantNotificationPreferences {
   final bool excessiveLight;
   final double excessiveLightLimit;
   final bool insufficientLight;
+  final double insufficientLightLimit;
   final bool thermalStress;
   final double thermalMax;
   final bool drySoil;
@@ -32,12 +34,13 @@ class PlantNotificationPreferences {
   factory PlantNotificationPreferences.fromMap(Map<String, dynamic> row) =>
       PlantNotificationPreferences(
         irrigationCompleted: row['irrigation_completed'] as bool? ?? true,
-        excessiveLight: row['excessive_light'] as bool? ?? true,
+        excessiveLight: row['excessive_light'] as bool? ?? false,
         excessiveLightLimit: _number(row['excessive_light_limit'], 80),
-        insufficientLight: row['insufficient_light'] as bool? ?? true,
-        thermalStress: row['thermal_stress'] as bool? ?? true,
+        insufficientLight: row['insufficient_light'] as bool? ?? false,
+        insufficientLightLimit: _number(row['insufficient_light_limit'], 100),
+        thermalStress: row['thermal_stress'] as bool? ?? false,
         thermalMax: _number(row['thermal_max'], 30),
-        drySoil: row['dry_soil'] as bool? ?? true,
+        drySoil: row['dry_soil'] as bool? ?? false,
         drySoilLimit: _number(row['dry_soil_limit'], 35),
         dryAir: row['dry_air'] as bool? ?? false,
         dryAirLimit: _number(row['dry_air_limit'], 35),
@@ -51,6 +54,7 @@ class PlantNotificationPreferences {
     'excessive_light': excessiveLight,
     'excessive_light_limit': excessiveLightLimit,
     'insufficient_light': insufficientLight,
+    'insufficient_light_limit': insufficientLightLimit,
     'thermal_stress': thermalStress,
     'thermal_max': thermalMax,
     'dry_soil': drySoil,

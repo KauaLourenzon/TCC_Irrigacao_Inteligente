@@ -43,8 +43,9 @@ class SupabaseHistoryStore {
     required String plantId,
     required String deviceId,
     required SensorReadingRecord reading,
+    String? sourceId,
   }) async {
-    await client.from('sensor_readings').insert({
+    final values = <String, dynamic>{
       'plant_id': plantId,
       'device_id': deviceId,
       'soil_moisture': reading.soilMoisture,
@@ -52,15 +53,28 @@ class SupabaseHistoryStore {
       'air_humidity': reading.airHumidity,
       'illuminance': reading.illuminance,
       'recorded_at': reading.recordedAt.toUtc().toIso8601String(),
-    });
+    };
+    if (sourceId != null && sourceId.isNotEmpty) {
+      values['source_id'] = sourceId;
+      await client
+          .from('sensor_readings')
+          .upsert(
+            values,
+            onConflict: 'device_id,source_id',
+            ignoreDuplicates: true,
+          );
+      return;
+    }
+    await client.from('sensor_readings').insert(values);
   }
 
   Future<void> insertEvent({
     required String plantId,
     required String deviceId,
     required IrrigationEventRecord event,
+    String? sourceId,
   }) async {
-    await client.from('irrigation_events').insert({
+    final values = <String, dynamic>{
       'plant_id': plantId,
       'device_id': deviceId,
       'valve': event.valve,
@@ -69,7 +83,19 @@ class SupabaseHistoryStore {
       'duration_seconds': event.durationSeconds,
       'status': event.status,
       'cancellation_reason': event.cancellationReason,
-    });
+    };
+    if (sourceId != null && sourceId.isNotEmpty) {
+      values['source_id'] = sourceId;
+      await client
+          .from('irrigation_events')
+          .upsert(
+            values,
+            onConflict: 'device_id,source_id',
+            ignoreDuplicates: true,
+          );
+      return;
+    }
+    await client.from('irrigation_events').insert(values);
   }
 
   Future<List<SensorReadingRecord>> listReadings({

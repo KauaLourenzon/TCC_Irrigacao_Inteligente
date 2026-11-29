@@ -33,6 +33,11 @@ migrate_working_dir/
 /build/
 /coverage/
 
+# Secrets used by Supabase Edge Functions
+supabase/functions/.env
+supabase/functions/.env.*
+!supabase/functions/.env.example
+
 # Symbolication related
 app.*.symbols
 
@@ -43,6 +48,9 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Supabase/Node dependencies generated locally
+node_modules/
 
 # Widget Preview related
 .widget_preview/

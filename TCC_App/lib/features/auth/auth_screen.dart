@@ -16,6 +16,7 @@ class _AuthScreenState extends State<AuthScreen> {
   final nameController = TextEditingController();
   bool isSignUp = false;
   bool isBusy = false;
+  bool showPassword = false;
 
   @override
   void dispose() {
@@ -49,7 +50,7 @@ class _AuthScreenState extends State<AuthScreen> {
         await auth.signInWithPassword(email: email, password: password);
       }
     } on AuthException catch (error) {
-      showMessage(error.message);
+      showMessage(isSignUp ? error.message : 'Email ou senha incorretos');
     } catch (_) {
       showMessage('Não foi possível conectar ao Supabase.');
     } finally {
@@ -58,7 +59,8 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   void showMessage(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   @override
@@ -108,21 +110,37 @@ class _AuthScreenState extends State<AuthScreen> {
                 const SizedBox(height: 14),
                 TextField(
                   controller: passwordController,
-                  obscureText: true,
-                  decoration: const InputDecoration(labelText: 'Senha'),
+                  obscureText: !showPassword,
+                  decoration: InputDecoration(
+                    labelText: 'Senha',
+                    suffixIcon: IconButton(
+                      tooltip: showPassword ? 'Ocultar senha' : 'Mostrar senha',
+                      onPressed: () =>
+                          setState(() => showPassword = !showPassword),
+                      icon: Icon(
+                        showPassword
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined,
+                      ),
+                    ),
+                  ),
                 ),
                 const SizedBox(height: 24),
                 FilledButton(
                   onPressed: isBusy ? null : submit,
-                  child: Text(isBusy
-                      ? 'Aguarde...'
-                      : (isSignUp ? 'Cadastrar' : 'Entrar')),
+                  child: Text(
+                    isBusy ? 'Aguarde...' : (isSignUp ? 'Cadastrar' : 'Entrar'),
+                  ),
                 ),
                 TextButton(
-                  onPressed: isBusy ? null : () => setState(() => isSignUp = !isSignUp),
-                  child: Text(isSignUp
-                      ? 'Já tenho uma conta'
-                      : 'Ainda não tenho uma conta'),
+                  onPressed: isBusy
+                      ? null
+                      : () => setState(() => isSignUp = !isSignUp),
+                  child: Text(
+                    isSignUp
+                        ? 'Já tenho uma conta'
+                        : 'Ainda não tenho uma conta',
+                  ),
                 ),
               ],
             ),

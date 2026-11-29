@@ -1,14 +1,16 @@
 /*
  * TCC - Irrigacao Inteligente | Firmware inicial ESP32
  *
- * Nesta primeira versao os sensores sao simulados. O barramento I2C, os pinos
- * e a estrutura de comunicacao ja estao preparados para a etapa de hardware.
+ * BME280, VEML7700, boia e entrada analogica do solo sao lidos fisicamente.
+ * A entrada analogica pode receber um potenciometro durante os testes de
+ * bancada.
  *
  * Dependencia: ArduinoJson (versao 7) instalada na Arduino IDE.
  */
 #include <ArduinoJson.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
+#include <LittleFS.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -19,23 +21,41 @@
 // ----------------------------- Pinagem -------------------------------------
 constexpr uint8_t PIN_BOMBA = 5;             // D5 / GPIO5
 constexpr uint8_t PIN_VALVULA_1 = 18;        // D18 / GPIO18 - nebulizacao
-constexpr uint8_t PIN_VALVULA_2 = 19;        // D19 / GPIO19 - gotejamento
+constexpr uint8_t PIN_VALVULA_2 = 19;        // D19 / GPIO19 - inundacao
 constexpr uint8_t PIN_SOLO = 34;              // D34 / GPIO34 - ADC
 constexpr uint8_t PIN_BOIA = 27;              // D27 / GPIO27
 constexpr uint8_t PIN_SDA = 21;               // D21 / GPIO21
 constexpr uint8_t PIN_SCL = 22;               // D22 / GPIO22
+constexpr uint8_t ENDERECO_VEML7700 = 0x10;
+constexpr uint8_t REG_VEML7700_CONFIG = 0x00;
+constexpr uint8_t REG_VEML7700_ALS = 0x04;
+constexpr uint8_t REG_BME280_ID = 0xD0;
+constexpr uint8_t REG_BME280_CTRL_HUM = 0xF2;
+constexpr uint8_t REG_BME280_CTRL_MEAS = 0xF4;
+constexpr uint8_t REG_BME280_CONFIG = 0xF5;
+constexpr uint8_t REG_BME280_DATA = 0xF7;
 
 // Modulos de rele normalmente sao acionados em nivel LOW.
 constexpr uint8_t RELE_LIGADO = LOW;
 constexpr uint8_t RELE_DESLIGADO = HIGH;
 constexpr uint8_t BOIA_SEM_AGUA = HIGH;
 
-constexpr bool SIMULAR_SENSORES = true;
+constexpr bool SIMULAR_SENSORES = false;
 constexpr uint8_t MAX_HORARIOS = 8;
 constexpr uint32_t INTERVALO_SENSORES_MS = 10000;
 constexpr uint32_t INTERVALO_NUVEM_MS = 30000;
+constexpr uint32_t INTERVALO_ESTABILIZACAO_BOIA_MS = 2000;
+constexpr uint32_t INTERVALO_INATIVIDADE_APP_MS = 15000;
+constexpr uint32_t INTERVALO_TELEMETRIA_FILA_MS = 5UL * 60UL * 1000UL;
 constexpr uint32_t INTERVALO_TENTATIVA_WIFI_MS = 15000;
 constexpr uint32_t INTERVALO_RESINCRONIZACAO_NTP_MS = 6UL * 60UL * 60UL * 1000UL;
+// Politica da fila offline: 288 itens no total, reservando no maximo 32
+// eventos. Telemetrias antigas sao descartadas primeiro; eventos so sao
+// descartados quando o limite exclusivo de eventos tambem for atingido.
+constexpr uint16_t MAX_ITENS_FILA_OFFLINE = 288;
+constexpr uint16_t MAX_EVENTOS_FILA_OFFLINE = 32;
+const char* CAMINHO_FILA_OFFLINE = "/offline_queue.jsonl";
+const char* CAMINHO_FILA_TEMPORARIA = "/offline_queue.tmp";
 
 // Deixe vazio para operar somente pela rede local. Exemplo:
 // https://seu-backend.com/api
@@ -70,11 +90,11 @@ struct Configuracao {
 };
 
 struct Leituras {
-  float temperatura = 24.0f;
-  float umidadeAr = 60.0f;
-  float pressao = 1013.0f;
-  float luminosidade = 4000.0f;
-  float umidadeSolo = 55.0f;
+  float temperatura = 0.0f;
+  float umidadeAr = 0.0f;
+  float pressao = 0.0f;
+  float luminosidade = 0.0f;
+  float umidadeSolo = 0.0f;
   bool semAgua = false;
 };
 
@@ -102,9 +122,43 @@ uint32_t ultimoEnvio = 0;
 uint32_t ultimoHorarioExecutado = 0;
 int32_t diaBaseProgramacao = -1;
 bool relogioSincronizado = false;
+bool firmwarePronto = false;
 bool wifiEstavaConectado = false;
+bool littleFsDisponivel = false;
+bool appJaSolicitouTelemetria = false;
+uint32_t ultimaRequisicaoTelemetriaApp = 0;
+uint32_t ultimoRegistroTelemetriaFila = 0;
+bool veml7700Disponivel = false;
+uint8_t enderecoBme280 = 0;
+bool bme280Disponivel = false;
+int32_t bme280TFine = 0;
+uint16_t bme280T1 = 0;
+int16_t bme280T2 = 0;
+int16_t bme280T3 = 0;
+uint16_t bme280P1 = 0;
+int16_t bme280P2 = 0;
+int16_t bme280P3 = 0;
+int16_t bme280P4 = 0;
+int16_t bme280P5 = 0;
+int16_t bme280P6 = 0;
+int16_t bme280P7 = 0;
+int16_t bme280P8 = 0;
+int16_t bme280P9 = 0;
+uint8_t bme280H1 = 0;
+int16_t bme280H2 = 0;
+uint8_t bme280H3 = 0;
+int16_t bme280H4 = 0;
+int16_t bme280H5 = 0;
+int8_t bme280H6 = 0;
+bool boiaInicializada = false;
+bool boiaLeituraAnterior = false;
+bool boiaEstadoEstavel = false;
+uint32_t inicioMudancaBoia = 0;
+bool alertaReservatorioAtivo = false;
+String linhasFilaOffline[MAX_ITENS_FILA_OFFLINE];
 uint32_t ultimaTentativaWiFi = 0;
 uint32_t ultimaSincronizacaoNtp = 0;
+bool wifiFalhouAposUltimaTentativa = false;
 
 String modoTexto(Modo modo) {
   if (modo == Modo::Manual) return "manual";
@@ -131,6 +185,167 @@ void responderErro(int status, const String& mensagem) {
   responderJson(status, documento);
 }
 
+String gerarIdFila(const char* tipo) {
+  String id = String(tipo) + "_" + String(millis()) + "_" +
+      String(contadorEventos);
+  return id;
+}
+
+uint16_t carregarLinhasFilaOffline();
+
+bool linhaDaFilaEhTipo(const String& linha, const char* tipo) {
+  JsonDocument documento;
+  if (deserializeJson(documento, linha)) return false;
+  return String(documento["tipo"] | "") == tipo;
+}
+
+uint16_t contarItensFilaOfflineDoTipo(const char* tipo) {
+  uint16_t total = carregarLinhasFilaOffline();
+  uint16_t quantidade = 0;
+  for (uint16_t i = 0; i < total; i++) {
+    if (linhaDaFilaEhTipo(linhasFilaOffline[i], tipo)) quantidade++;
+  }
+  return quantidade;
+}
+
+int indiceMaisAntigoFilaOfflineDoTipo(const char* tipo) {
+  uint16_t total = carregarLinhasFilaOffline();
+  for (uint16_t i = 0; i < total; i++) {
+    if (linhaDaFilaEhTipo(linhasFilaOffline[i], tipo)) return i;
+  }
+  return -1;
+}
+
+void removerLinhaFilaOffline(uint16_t indice, uint16_t& total) {
+  if (indice >= total) return;
+  for (uint16_t i = indice; i + 1 < total; i++) {
+    linhasFilaOffline[i] = linhasFilaOffline[i + 1];
+  }
+  linhasFilaOffline[total - 1] = "";
+  total--;
+}
+
+uint16_t carregarLinhasFilaOffline() {
+  for (uint16_t i = 0; i < MAX_ITENS_FILA_OFFLINE; i++) {
+    linhasFilaOffline[i] = "";
+  }
+  if (!littleFsDisponivel) return 0;
+  File arquivo = LittleFS.open(CAMINHO_FILA_OFFLINE, FILE_READ);
+  if (!arquivo) return 0;
+  uint16_t total = 0;
+  while (arquivo.available() && total < MAX_ITENS_FILA_OFFLINE) {
+    String linha = arquivo.readStringUntil('\n');
+    linha.trim();
+    if (linha.isEmpty()) continue;
+    linhasFilaOffline[total++] = linha;
+  }
+  arquivo.close();
+  return total;
+}
+
+bool salvarLinhasFilaOffline(uint16_t total) {
+  if (!littleFsDisponivel) return false;
+  LittleFS.remove(CAMINHO_FILA_TEMPORARIA);
+  File temporario = LittleFS.open(CAMINHO_FILA_TEMPORARIA, FILE_WRITE);
+  if (!temporario) return false;
+  for (uint16_t i = 0; i < total; i++) {
+    temporario.println(linhasFilaOffline[i]);
+  }
+  temporario.close();
+  LittleFS.remove(CAMINHO_FILA_OFFLINE);
+  return LittleFS.rename(CAMINHO_FILA_TEMPORARIA, CAMINHO_FILA_OFFLINE);
+}
+
+uint16_t quantidadeFilaOffline() {
+  return carregarLinhasFilaOffline();
+}
+
+bool adicionarItemFilaOffline(
+    const char* tipo,
+    const String& id,
+    const String& corpo
+) {
+  if (!littleFsDisponivel) return false;
+  JsonDocument item;
+  item["tipo"] = tipo;
+  item["id"] = id;
+  item["corpo"] = corpo;
+  String linha;
+  serializeJson(item, linha);
+
+  uint16_t total = carregarLinhasFilaOffline();
+  if (String(tipo) == "evento" &&
+      contarItensFilaOfflineDoTipo("evento") >= MAX_EVENTOS_FILA_OFFLINE) {
+    const int indiceEvento = indiceMaisAntigoFilaOfflineDoTipo("evento");
+    if (indiceEvento >= 0) {
+      removerLinhaFilaOffline(indiceEvento, total);
+      Serial.println("Limite de eventos offline atingido; evento antigo descartado.");
+    }
+  }
+  if (total >= MAX_ITENS_FILA_OFFLINE) {
+    int indiceDescarte = indiceMaisAntigoFilaOfflineDoTipo("telemetria");
+    if (indiceDescarte < 0 && String(tipo) == "evento") {
+      indiceDescarte = indiceMaisAntigoFilaOfflineDoTipo("evento");
+    }
+    if (indiceDescarte < 0) {
+      Serial.println("Fila offline cheia; telemetria descartada.");
+      return false;
+    }
+    removerLinhaFilaOffline(indiceDescarte, total);
+    Serial.println("Fila offline cheia; item antigo descartado conforme a politica.");
+  }
+  if (total < MAX_ITENS_FILA_OFFLINE) {
+    File arquivo = LittleFS.open(CAMINHO_FILA_OFFLINE, FILE_APPEND);
+    if (!arquivo) return false;
+    arquivo.println(linha);
+    arquivo.close();
+    return true;
+  }
+
+  // Ao atingir o limite, descarta primeiro a telemetria mais antiga para
+  // preservar eventos, que são mais importantes para o histórico.
+  int indiceDescarte = -1;
+  for (uint16_t i = 0; i < total; i++) {
+    if (linhaDaFilaEhTipo(linhasFilaOffline[i], "telemetria")) {
+      indiceDescarte = i;
+      break;
+    }
+  }
+  if (indiceDescarte < 0) indiceDescarte = 0;
+  for (uint16_t i = indiceDescarte; i + 1 < total; i++) {
+    linhasFilaOffline[i] = linhasFilaOffline[i + 1];
+  }
+  linhasFilaOffline[total - 1] = linha;
+  Serial.println("Fila offline cheia; item antigo descartado.");
+  return salvarLinhasFilaOffline(total);
+}
+
+uint16_t confirmarItensFilaOffline(JsonArray ids) {
+  uint16_t total = quantidadeFilaOffline();
+  if (total == 0) return 0;
+  uint16_t mantidos = 0;
+  uint16_t removidos = 0;
+  for (uint16_t i = 0; i < total; i++) {
+    JsonDocument item;
+    if (deserializeJson(item, linhasFilaOffline[i])) continue;
+    const String id = item["id"] | "";
+    bool confirmar = false;
+    for (JsonVariant candidato : ids) {
+      if (id == (candidato | "")) {
+        confirmar = true;
+        break;
+      }
+    }
+    if (confirmar) {
+      removidos++;
+    } else {
+      linhasFilaOffline[mantidos++] = linhasFilaOffline[i];
+    }
+  }
+  if (removidos > 0) salvarLinhasFilaOffline(mantidos);
+  return removidos;
+}
+
 void desligarAtuadores() {
   digitalWrite(PIN_BOMBA, RELE_DESLIGADO);
   digitalWrite(PIN_VALVULA_1, RELE_DESLIGADO);
@@ -141,6 +356,16 @@ void registrarEvento(const String& evento) {
   ultimoEvento = evento;
   contadorEventos++;
   Serial.println("[EVENTO] " + evento);
+  if (!littleFsDisponivel) return;
+  JsonDocument documento;
+  documento["evento"] = evento;
+  documento["evento_id"] = contadorEventos;
+  documento["inicio"] = static_cast<long>(ultimoEventoInicio);
+  documento["duracao"] = ultimoEventoDuracao;
+  documento["valvula"] = ultimoEventoValvula;
+  String corpo;
+  serializeJson(documento, corpo);
+  adicionarItemFilaOffline("evento", gerarIdFila("evento"), corpo);
 }
 
 bool valvulaValida(uint8_t valvula) {
@@ -199,31 +424,196 @@ void cancelarIrrigacao(const String& motivo) {
 }
 
 void processarSegurancaReservatorio() {
-  // A boia e lida a cada ciclo para cortar a alimentacao imediatamente.
-  leituras.semAgua = digitalRead(PIN_BOIA) == BOIA_SEM_AGUA;
-  if (leituras.semAgua && irrigacao.ativa) {
+  // O corte dos atuadores usa a leitura bruta para ser imediato. O estado
+  // publicado e o evento esperam 2 s estaveis para evitar ruido da boia.
+  const bool semAguaBruto = digitalRead(PIN_BOIA) == BOIA_SEM_AGUA;
+  if (!boiaInicializada) {
+    boiaInicializada = true;
+    boiaLeituraAnterior = semAguaBruto;
+    inicioMudancaBoia = millis();
+  } else if (semAguaBruto != boiaLeituraAnterior) {
+    boiaLeituraAnterior = semAguaBruto;
+    inicioMudancaBoia = millis();
+  }
+  if (millis() - inicioMudancaBoia >= INTERVALO_ESTABILIZACAO_BOIA_MS) {
+    boiaEstadoEstavel = boiaLeituraAnterior;
+  }
+  leituras.semAgua = boiaEstadoEstavel;
+
+  if (semAguaBruto && irrigacao.ativa) {
     cancelarIrrigacao("reservatorio_vazio");
   }
+  if (boiaEstadoEstavel && !alertaReservatorioAtivo) {
+    registrarEvento("reservatorio_sem_agua");
+    alertaReservatorioAtivo = true;
+  } else if (!boiaEstadoEstavel) {
+    alertaReservatorioAtivo = false;
+  }
+}
+
+uint16_t bmeU16(const uint8_t* dados) {
+  return static_cast<uint16_t>(dados[0]) |
+      (static_cast<uint16_t>(dados[1]) << 8);
+}
+
+int16_t bmeS16(const uint8_t* dados) {
+  return static_cast<int16_t>(bmeU16(dados));
+}
+
+bool lerBmeBytes(uint8_t registro, uint8_t* destino, size_t quantidade) {
+  Wire.beginTransmission(enderecoBme280);
+  Wire.write(registro);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(enderecoBme280, static_cast<uint8_t>(quantidade)) != quantidade) {
+    return false;
+  }
+  for (size_t i = 0; i < quantidade; i++) destino[i] = Wire.read();
+  return true;
+}
+
+void escreverBmeRegistro(uint8_t registro, uint8_t valor) {
+  Wire.beginTransmission(enderecoBme280);
+  Wire.write(registro);
+  Wire.write(valor);
+  Wire.endTransmission();
+}
+
+bool iniciarBme280() {
+  for (const uint8_t endereco : {
+         static_cast<uint8_t>(0x76), static_cast<uint8_t>(0x77)
+       }) {
+    enderecoBme280 = endereco;
+    uint8_t id = 0;
+    if (!lerBmeBytes(REG_BME280_ID, &id, 1) || id != 0x60) continue;
+
+    uint8_t calibracao[26] = {};
+    uint8_t calibracaoUmidade[7] = {};
+    if (!lerBmeBytes(0x88, calibracao, sizeof(calibracao)) ||
+        !lerBmeBytes(0xE1, calibracaoUmidade, sizeof(calibracaoUmidade))) {
+      return false;
+    }
+    bme280T1 = bmeU16(&calibracao[0]);
+    bme280T2 = bmeS16(&calibracao[2]);
+    bme280T3 = bmeS16(&calibracao[4]);
+    bme280P1 = bmeU16(&calibracao[6]);
+    bme280P2 = bmeS16(&calibracao[8]);
+    bme280P3 = bmeS16(&calibracao[10]);
+    bme280P4 = bmeS16(&calibracao[12]);
+    bme280P5 = bmeS16(&calibracao[14]);
+    bme280P6 = bmeS16(&calibracao[16]);
+    bme280P7 = bmeS16(&calibracao[18]);
+    bme280P8 = bmeS16(&calibracao[20]);
+    bme280P9 = bmeS16(&calibracao[22]);
+    bme280H1 = calibracao[25];
+    bme280H2 = bmeS16(&calibracaoUmidade[0]);
+    bme280H3 = calibracaoUmidade[2];
+    bme280H4 = static_cast<int16_t>((calibracaoUmidade[3] << 4) |
+        (calibracaoUmidade[4] & 0x0F));
+    bme280H5 = static_cast<int16_t>((calibracaoUmidade[5] << 4) |
+        (calibracaoUmidade[4] >> 4));
+    if (bme280H4 & 0x0800) bme280H4 |= 0xF000;
+    if (bme280H5 & 0x0800) bme280H5 |= 0xF000;
+    bme280H6 = static_cast<int8_t>(calibracaoUmidade[6]);
+
+    escreverBmeRegistro(REG_BME280_CTRL_HUM, 0x01);
+    escreverBmeRegistro(REG_BME280_CONFIG, 0x00);
+    // Temperatura, pressao e umidade em oversampling x1, modo normal.
+    escreverBmeRegistro(REG_BME280_CTRL_MEAS, 0x27);
+    delay(100);
+    return true;
+  }
+  return false;
+}
+
+bool lerBme280(float& temperatura, float& pressao, float& umidade) {
+  uint8_t dados[8] = {};
+  if (!lerBmeBytes(REG_BME280_DATA, dados, sizeof(dados))) return false;
+  const int32_t adcP = (static_cast<int32_t>(dados[0]) << 12) |
+      (static_cast<int32_t>(dados[1]) << 4) | (dados[2] >> 4);
+  const int32_t adcT = (static_cast<int32_t>(dados[3]) << 12) |
+      (static_cast<int32_t>(dados[4]) << 4) | (dados[5] >> 4);
+  const int32_t adcH = (static_cast<int32_t>(dados[6]) << 8) | dados[7];
+
+  const int32_t var1 = ((((adcT >> 3) -
+      (static_cast<int32_t>(bme280T1) << 1))) * bme280T2) >> 11;
+  const int32_t var2 = (((((adcT >> 4) - bme280T1) *
+      ((adcT >> 4) - bme280T1)) >> 12) * bme280T3) >> 14;
+  bme280TFine = var1 + var2;
+  temperatura = ((bme280TFine * 5 + 128) >> 8) / 100.0f;
+
+  int64_t pVar1 = bme280TFine - 128000;
+  int64_t pVar2 = pVar1 * pVar1 * bme280P6;
+  pVar2 += (pVar1 * bme280P5) << 17;
+  pVar2 += static_cast<int64_t>(bme280P4) << 35;
+  pVar1 = ((pVar1 * pVar1 * bme280P3) >> 8) +
+      ((pVar1 * bme280P2) << 12);
+  pVar1 = (((static_cast<int64_t>(1) << 47) + pVar1) * bme280P1) >> 33;
+  if (pVar1 == 0) return false;
+  int64_t pressaoBruta = 1048576 - adcP;
+  pressaoBruta = (((pressaoBruta << 31) - pVar2) * 3125) / pVar1;
+  pVar1 = (bme280P9 * (pressaoBruta >> 13) * (pressaoBruta >> 13)) >> 25;
+  pVar2 = (bme280P8 * pressaoBruta) >> 19;
+  pressaoBruta = ((pressaoBruta + pVar1 + pVar2) >> 8) +
+      (static_cast<int64_t>(bme280P7) << 4);
+  pressao = pressaoBruta / 256.0f / 100.0f;
+
+  int32_t umidadeBruta = bme280TFine - 76800;
+  umidadeBruta = (((((adcH << 14) - (static_cast<int32_t>(bme280H4) << 20) -
+      (static_cast<int32_t>(bme280H5) * umidadeBruta)) + 16384) >> 15) *
+      (((((((umidadeBruta * static_cast<int32_t>(bme280H6)) >> 10) *
+      (((umidadeBruta * static_cast<int32_t>(bme280H3)) >> 11) + 32768)) >> 10) +
+      2097152) * bme280H2 + 8192) >> 14));
+  umidadeBruta -= ((((umidadeBruta >> 15) * (umidadeBruta >> 15)) >> 7) *
+      bme280H1) >> 4;
+  umidade = constrain(umidadeBruta / 1024.0f, 0.0f, 100.0f);
+  return true;
+}
+
+void escreverRegistroVeml7700(uint8_t registro, uint16_t valor) {
+  Wire.beginTransmission(ENDERECO_VEML7700);
+  Wire.write(registro);
+  Wire.write(valor & 0xFF);
+  Wire.write((valor >> 8) & 0xFF);
+  Wire.endTransmission();
+}
+
+bool iniciarVeml7700() {
+  Wire.beginTransmission(ENDERECO_VEML7700);
+  if (Wire.endTransmission() != 0) return false;
+  // Ganho x1, integracao de 100 ms, sensor ALS ligado.
+  escreverRegistroVeml7700(REG_VEML7700_CONFIG, 0x0000);
+  delay(120);
+  return true;
+}
+
+float lerLuminosidadeVeml7700() {
+  Wire.beginTransmission(ENDERECO_VEML7700);
+  Wire.write(REG_VEML7700_ALS);
+  if (Wire.endTransmission(false) != 0) return 0.0f;
+  if (Wire.requestFrom(ENDERECO_VEML7700, static_cast<uint8_t>(2)) != 2) {
+    return 0.0f;
+  }
+  const uint16_t bruto = Wire.read() | (Wire.read() << 8);
+  // Resolucao do VEML7700 em ganho x1 e IT 100 ms.
+  return bruto * 0.0576f;
 }
 
 void atualizarSensores() {
   if (millis() - ultimaLeitura < INTERVALO_SENSORES_MS) return;
   ultimaLeitura = millis();
 
-  if (SIMULAR_SENSORES) {
-    float fase = millis() / 60000.0f;
-    leituras.temperatura = 24.0f + sin(fase) * 2.0f;
-    leituras.umidadeAr = 62.0f + sin(fase * 0.7f) * 8.0f;
-    leituras.pressao = 1013.0f + sin(fase * 0.2f) * 4.0f;
-    leituras.luminosidade = max(0.0f, 4200.0f + sin(fase * 1.4f) * 1800.0f);
-    leituras.umidadeSolo = 52.0f + sin(fase * 0.35f) * 8.0f;
-    // A boia continua sendo lida fisicamente mesmo com os demais sensores simulados.
-    leituras.semAgua = digitalRead(PIN_BOIA) == BOIA_SEM_AGUA;
-  } else {
-    // Reservado para a leitura real dos sensores na proxima etapa.
-    leituras.umidadeSolo = analogRead(PIN_SOLO) / 4095.0f * 100.0f;
-    leituras.semAgua = digitalRead(PIN_BOIA) == BOIA_SEM_AGUA;
+  if (!bme280Disponivel ||
+      !lerBme280(leituras.temperatura, leituras.pressao, leituras.umidadeAr)) {
+    leituras.temperatura = 0.0f;
+    leituras.pressao = 0.0f;
+    leituras.umidadeAr = 0.0f;
   }
+  // O potenciometro ocupa temporariamente o lugar do sensor de umidade do solo.
+  leituras.umidadeSolo = analogRead(PIN_SOLO) / 4095.0f * 100.0f;
+  leituras.luminosidade = veml7700Disponivel
+      ? lerLuminosidadeVeml7700()
+      : 0.0f;
+  leituras.semAgua = digitalRead(PIN_BOIA) == BOIA_SEM_AGUA;
 }
 
 void salvarConfiguracao() {
@@ -290,6 +680,8 @@ void jsonLeituras(JsonObject documento) {
   documento["umidade_solo"] = leituras.umidadeSolo;
   documento["sem_agua"] = leituras.semAgua;
   documento["sensores_simulados"] = SIMULAR_SENSORES;
+  documento["bme280_ok"] = bme280Disponivel;
+  documento["veml7700_ok"] = veml7700Disponivel;
 }
 
 void jsonConfiguracao(JsonDocument& documento) {
@@ -317,11 +709,16 @@ void jsonConfiguracao(JsonDocument& documento) {
 }
 
 void rotaTelemetria() {
+  appJaSolicitouTelemetria = true;
+  ultimaRequisicaoTelemetriaApp = millis();
   JsonDocument documento;
   documento["ok"] = true;
   documento["device_id"] = WiFi.macAddress();
   documento["plant_id"] = preferences.getString("plant_id", "");
   documento["wifi_ssid"] = preferences.getString("ssid", "");
+  documento["wifi_conectado"] = WiFi.status() == WL_CONNECTED;
+  documento["ntp_sincronizado"] = relogioSincronizado;
+  documento["firmware_pronto"] = firmwarePronto;
   jsonLeituras(documento["sensores"].to<JsonObject>());
   documento["irrigacao_ativa"] = irrigacao.ativa;
   documento["valvula_ativa"] = irrigacao.valvula;
@@ -331,6 +728,8 @@ void rotaTelemetria() {
   documento["ultimo_evento_inicio"] = static_cast<long>(ultimoEventoInicio);
   documento["ultimo_evento_duracao"] = ultimoEventoDuracao;
   documento["ultimo_evento_valvula"] = ultimoEventoValvula;
+  documento["fila_offline_itens"] = quantidadeFilaOffline();
+  documento["fila_offline_ok"] = littleFsDisponivel;
   responderJson(200, documento);
 }
 
@@ -427,6 +826,76 @@ void rotaEventos() {
   responderJson(200, documento);
 }
 
+void registrarTelemetriaNaFila() {
+  if (!littleFsDisponivel) return;
+  JsonDocument documento;
+  documento["device_id"] = WiFi.macAddress();
+  documento["plant_id"] = preferences.getString("plant_id", "");
+  documento["timestamp"] = static_cast<long>(time(nullptr));
+  jsonLeituras(documento["sensores"].to<JsonObject>());
+  documento["irrigacao_ativa"] = irrigacao.ativa;
+  documento["valvula_ativa"] = irrigacao.valvula;
+  documento["evento"] = ultimoEvento;
+  documento["evento_id"] = contadorEventos;
+  String corpo;
+  serializeJson(documento, corpo);
+  if (adicionarItemFilaOffline("telemetria", gerarIdFila("telemetria"), corpo)) {
+    Serial.printf("[FILA] Telemetria salva; itens=%u\n", quantidadeFilaOffline());
+  }
+}
+
+void processarTelemetriaComAppAusente() {
+  if (!appJaSolicitouTelemetria || !littleFsDisponivel) return;
+  if (millis() - ultimaRequisicaoTelemetriaApp < INTERVALO_INATIVIDADE_APP_MS) {
+    return;
+  }
+  if (millis() - ultimoRegistroTelemetriaFila < INTERVALO_TELEMETRIA_FILA_MS) {
+    return;
+  }
+  ultimoRegistroTelemetriaFila = millis();
+  registrarTelemetriaNaFila();
+}
+
+void rotaFilaOffline() {
+  if (server.method() == HTTP_GET) {
+    const uint16_t limite = constrain(
+        server.arg("limite").toInt(), 1, 50);
+    const uint16_t total = quantidadeFilaOffline();
+    JsonDocument documento;
+    documento["ok"] = true;
+    documento["total"] = total;
+    documento["limite"] = limite;
+    JsonArray itens = documento["itens"].to<JsonArray>();
+    for (uint16_t i = 0; i < total && i < limite; i++) {
+      JsonDocument item;
+      if (deserializeJson(item, linhasFilaOffline[i])) continue;
+      JsonObject saida = itens.add<JsonObject>();
+      saida["tipo"] = item["tipo"] | "";
+      saida["id"] = item["id"] | "";
+      saida["corpo"] = item["corpo"] | "";
+    }
+    documento["mais_itens"] = total > limite;
+    responderJson(200, documento);
+    return;
+  }
+
+  JsonDocument documento;
+  if (deserializeJson(documento, server.arg("plain"))) {
+    responderErro(400, "JSON invalido");
+    return;
+  }
+  JsonArray ids = documento["ids"].as<JsonArray>();
+  if (ids.isNull()) {
+    responderErro(400, "ids obrigatorio");
+    return;
+  }
+  JsonDocument resposta;
+  resposta["ok"] = true;
+  resposta["confirmados"] = confirmarItensFilaOffline(ids);
+  resposta["restantes"] = quantidadeFilaOffline();
+  responderJson(200, resposta);
+}
+
 void rotaReset() {
   preferences.clear();
   desligarAtuadores();
@@ -449,6 +918,30 @@ void iniciarPontoDeAcesso() {
   Serial.println("IP do AP: " + WiFi.softAPIP().toString());
 }
 
+bool testarCredenciaisWiFi(const String& ssid, const String& senha) {
+  // Mantem o AP ativo durante o teste para que o app receba o resultado,
+  // inclusive quando a senha da rede residencial estiver incorreta.
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(ssid.c_str(), senha.c_str());
+  Serial.print("Validando credenciais do Wi-Fi");
+  const uint32_t inicio = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - inicio < 15000) {
+    delay(300);
+    Serial.print('.');
+  }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiFalhouAposUltimaTentativa = false;
+    Serial.println("Credenciais validas: " + WiFi.localIP().toString());
+    return true;
+  }
+  wifiFalhouAposUltimaTentativa = true;
+  Serial.println("Credenciais rejeitadas ou rede indisponivel.");
+  WiFi.disconnect(false);
+  iniciarPontoDeAcesso();
+  return false;
+}
+
 bool conectarWiFiSalvo() {
   String ssid = preferences.getString("ssid", "");
   String senha = preferences.getString("senha", "");
@@ -461,7 +954,10 @@ bool conectarWiFiSalvo() {
     delay(300); Serial.print('.');
   }
   Serial.println();
-  if (WiFi.status() != WL_CONNECTED) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    wifiFalhouAposUltimaTentativa = true;
+    return false;
+  }
   Serial.println("Wi-Fi conectado: " + WiFi.localIP().toString());
   WiFi.setAutoReconnect(true);
   return true;
@@ -506,7 +1002,8 @@ void processarConexaoWiFi() {
   }
 
   String ssid = preferences.getString("ssid", "");
-  if (ssid.isEmpty() || millis() - ultimaTentativaWiFi < INTERVALO_TENTATIVA_WIFI_MS) return;
+  if (ssid.isEmpty() || wifiFalhouAposUltimaTentativa ||
+      millis() - ultimaTentativaWiFi < INTERVALO_TENTATIVA_WIFI_MS) return;
   ultimaTentativaWiFi = millis();
   Serial.println("Tentando reconectar ao Wi-Fi...");
   WiFi.reconnect();
@@ -522,9 +1019,18 @@ void iniciarMDNS() {
 }
 
 void rotaRedes() {
-  int quantidade = WiFi.scanNetworks();
+  int quantidade = -1;
+  for (uint8_t tentativa = 0; tentativa < 3 && quantidade < 0; tentativa++) {
+    WiFi.scanDelete();
+    quantidade = WiFi.scanNetworks(false, true, false, 300);
+    if (quantidade < 0) delay(250);
+  }
+
   JsonDocument documento;
   JsonArray redes = documento["redes"].to<JsonArray>();
+  documento["scan_ok"] = quantidade >= 0;
+  if (quantidade < 0) quantidade = 0;
+
   for (int i = 0; i < quantidade; i++) {
     JsonObject rede = redes.add<JsonObject>();
     rede["ssid"] = WiFi.SSID(i);
@@ -541,11 +1047,19 @@ void rotaSalvarRede() {
   }
   String ssid = documento["ssid"] | "";
   if (ssid.isEmpty()) { responderErro(400, "SSID obrigatorio"); return; }
+  const String senha = documento["senha"] | "";
+  if (!testarCredenciaisWiFi(ssid, senha)) {
+    responderErro(422, "Nao foi possivel conectar a rede Wi-Fi com essas credenciais");
+    return;
+  }
   preferences.putString("ssid", ssid);
-  preferences.putString("senha", documento["senha"] | "");
+  preferences.putString("senha", senha);
   preferences.putString("device_token", documento["device_token"] | "");
   preferences.putString("plant_id", documento["plant_id"] | "");
-  JsonDocument resposta; resposta["ok"] = true; resposta["mensagem"] = "Rede salva; reiniciando";
+  JsonDocument resposta;
+  resposta["ok"] = true;
+  resposta["wifi_conectado"] = WiFi.status() == WL_CONNECTED;
+  resposta["mensagem"] = "Rede salva; reiniciando";
   responderJson(200, resposta);
   delay(500); ESP.restart();
 }
@@ -558,6 +1072,8 @@ void configurarRotas() {
   server.on("/api/config", HTTP_POST, rotaConfiguracao);
   server.on("/api/command", HTTP_POST, rotaComando);
   server.on("/api/events", HTTP_GET, rotaEventos);
+  server.on("/api/offline-queue", HTTP_GET, rotaFilaOffline);
+  server.on("/api/offline-queue/ack", HTTP_POST, rotaFilaOffline);
   server.on("/api/reset", HTTP_POST, rotaReset);
   server.onNotFound(rotaNaoEncontrada);
   server.begin();
@@ -651,12 +1167,19 @@ void setup() {
   pinMode(PIN_VALVULA_2, OUTPUT);
   pinMode(PIN_SOLO, INPUT);
   pinMode(PIN_BOIA, INPUT_PULLUP);
+  analogReadResolution(12);
   desligarAtuadores();
 
   Wire.begin(PIN_SDA, PIN_SCL);
   Serial.println("I2C iniciado: SDA GPIO21 / SCL GPIO22");
   Serial.println("BME280 esperado em 0x76; VEML7700 esperado em 0x10");
+  bme280Disponivel = iniciarBme280();
+  Serial.println("BME280: " + String(bme280Disponivel ? "OK" : "NAO ENCONTRADO"));
+  veml7700Disponivel = iniciarVeml7700();
+  Serial.println("VEML7700: " + String(veml7700Disponivel ? "OK" : "NAO ENCONTRADO"));
 
+  littleFsDisponivel = LittleFS.begin(true);
+  Serial.println("LittleFS: " + String(littleFsDisponivel ? "OK" : "FALHA"));
   preferences.begin("irrigacao", false);
   carregarConfiguracao();
   if (conectarWiFiSalvo()) {
@@ -667,7 +1190,8 @@ void setup() {
   }
   iniciarMDNS();
   configurarRotas();
-  Serial.println("Firmware pronto. Sensores simulados: " + String(SIMULAR_SENSORES ? "SIM" : "NAO"));
+  firmwarePronto = true;
+  Serial.println("Firmware pronto. Sensores fisicos: BME280, VEML7700, solo e boia.");
 }
 
 void loop() {
@@ -677,6 +1201,7 @@ void loop() {
   processarSegurancaReservatorio();
   processarIrrigacaoAtiva();
   processarProgramacao();
+  processarTelemetriaComAppAusente();
   enviarTelemetriaNuvem();
   delay(2);
 }

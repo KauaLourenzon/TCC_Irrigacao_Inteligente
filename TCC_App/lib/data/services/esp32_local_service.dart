@@ -33,23 +33,26 @@ class Esp32LocalService {
 
   /// Descobre o ESP32 que anuncia o servico HTTP via mDNS.
   /// Retorna uma URL como http://192.168.1.42:80 ou null quando nao encontra.
-  Future<String?> discoverByMdns({Duration timeout = const Duration(seconds: 4)}) async {
+  Future<String?> discoverByMdns({
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
     // O Android nao suporta reusePort no socket Dart. A biblioteca solicita
     // true por padrao, o que gera erros no Logcat e pode impedir o mDNS.
     final client = MDnsClient(
-      rawDatagramSocketFactory: (
-        host,
-        port, {
-        bool reuseAddress = true,
-        bool reusePort = true,
-        int ttl = 1,
-      }) => RawDatagramSocket.bind(
-        host,
-        port,
-        reuseAddress: reuseAddress,
-        reusePort: false,
-        ttl: ttl,
-      ),
+      rawDatagramSocketFactory:
+          (
+            host,
+            port, {
+            bool reuseAddress = true,
+            bool reusePort = true,
+            int ttl = 1,
+          }) => RawDatagramSocket.bind(
+            host,
+            port,
+            reuseAddress: reuseAddress,
+            reusePort: false,
+            ttl: ttl,
+          ),
     );
     try {
       await client.start();
@@ -79,7 +82,10 @@ class Esp32LocalService {
     try {
       await _client.get<Map<String, dynamic>>(
         '$baseUrl/api/telemetry',
-        options: Options(connectTimeout: const Duration(seconds: 3), receiveTimeout: const Duration(seconds: 3)),
+        options: Options(
+          connectTimeout: const Duration(seconds: 3),
+          receiveTimeout: const Duration(seconds: 3),
+        ),
       );
       return true;
     } catch (_) {
@@ -92,10 +98,13 @@ class Esp32LocalService {
   }) async {
     final response = await _client.get<Map<String, dynamic>>(
       '$baseUrl/networks',
-      options: Options(connectTimeout: const Duration(seconds: 5), receiveTimeout: const Duration(seconds: 5)),
+      options: Options(
+        connectTimeout: const Duration(seconds: 5),
+        receiveTimeout: const Duration(seconds: 15),
+      ),
     );
     final data = response.data?['redes'];
-    if (data is! List) return const [];
+    if (data == null) return const [];
     return [
       for (final item in data.whereType<Map>())
         Esp32WifiNetwork(
@@ -106,14 +115,14 @@ class Esp32LocalService {
     ];
   }
 
-  Future<void> configureNetwork({
+  Future<bool> configureNetwork({
     String baseUrl = 'http://192.168.4.1',
     required String ssid,
     required String password,
     String deviceToken = '',
     String plantId = '',
   }) async {
-    await _client.post<void>(
+    final response = await _client.post<Map<String, dynamic>>(
       '$baseUrl/config',
       data: {
         'ssid': ssid,
@@ -123,17 +132,102 @@ class Esp32LocalService {
       },
       options: Options(
         connectTimeout: const Duration(seconds: 5),
-        receiveTimeout: const Duration(seconds: 5),
+        receiveTimeout: const Duration(seconds: 20),
       ),
     );
+    return response.data?['wifi_conectado'] == true;
   }
 
   Future<Map<String, dynamic>> telemetry({required String baseUrl}) async {
     final response = await _client.get<Map<String, dynamic>>(
       '$baseUrl/api/telemetry',
-      options: Options(connectTimeout: const Duration(seconds: 3), receiveTimeout: const Duration(seconds: 3)),
+      options: Options(
+        connectTimeout: const Duration(seconds: 3),
+        receiveTimeout: const Duration(seconds: 12),
+      ),
     );
     return response.data ?? const {};
+  }
+
+  /// Aguarda o ESP32 reiniciar, conectar ao Wi-Fi, sincronizar o relogio e
+  /// terminar a inicializacao do firmware.
+  ///
+  /// O endereco pode mudar depois que o ESP32 sai do Access Point e entra na
+  /// rede residencial; por isso a descoberta mDNS e tentada durante a espera.
+  Future<String?> waitUntilReady({
+    String initialBaseUrl = 'http://192.168.4.1',
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    var candidate = initialBaseUrl;
+    var attempt = 0;
+    final deadline = DateTime.now().add(timeout);
+
+    while (DateTime.now().isBefore(deadline)) {
+      try {
+        final payload = await telemetry(baseUrl: candidate);
+        final ready =
+            payload['wifi_conectado'] == true &&
+            payload['ntp_sincronizado'] == true &&
+            payload['firmware_pronto'] == true;
+        if (ready) return candidate;
+      } catch (_) {
+        // Durante o reinicio o ESP32 fica temporariamente indisponivel.
+      }
+
+      attempt++;
+      if (attempt.isEven) {
+        // Reavalia a rede ativa depois que o Access Point do ESP32 cai.
+        await bindToWifiNetwork();
+        final discovered = await discoverByMdns(
+          timeout: const Duration(seconds: 2),
+        );
+        if (discovered != null) candidate = discovered;
+      }
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+    return null;
+  }
+
+  /// Lê um lote da fila persistente mantida pelo ESP32.
+  Future<List<Esp32OfflineQueueItem>> offlineQueue({
+    required String baseUrl,
+    int limit = 20,
+  }) async {
+    final response = await _client.get<Map<String, dynamic>>(
+      '$baseUrl/api/offline-queue',
+      queryParameters: {'limite': limit},
+      options: Options(
+        connectTimeout: const Duration(seconds: 5),
+        receiveTimeout: const Duration(seconds: 12),
+      ),
+    );
+    final items = response.data?['itens'];
+    if (items is! List) return const [];
+    return [
+      for (final item in items.whereType<Map>())
+        Esp32OfflineQueueItem(
+          type: item['tipo']?.toString() ?? '',
+          id: item['id']?.toString() ?? '',
+          body: item['corpo']?.toString() ?? '',
+        ),
+    ];
+  }
+
+  /// Remove da fila somente os itens que o app já processou.
+  Future<int> acknowledgeOfflineQueue({
+    required String baseUrl,
+    required List<String> ids,
+  }) async {
+    if (ids.isEmpty) return 0;
+    final response = await _client.post<Map<String, dynamic>>(
+      '$baseUrl/api/offline-queue/ack',
+      data: {'ids': ids},
+      options: Options(
+        connectTimeout: const Duration(seconds: 5),
+        receiveTimeout: const Duration(seconds: 12),
+      ),
+    );
+    return (response.data?['confirmados'] as num?)?.toInt() ?? 0;
   }
 
   Future<void> sendCommand({
@@ -174,4 +268,16 @@ class Esp32WifiNetwork {
   final String ssid;
   final int signal;
   final bool secured;
+}
+
+class Esp32OfflineQueueItem {
+  const Esp32OfflineQueueItem({
+    required this.type,
+    required this.id,
+    required this.body,
+  });
+
+  final String type;
+  final String id;
+  final String body;
 }

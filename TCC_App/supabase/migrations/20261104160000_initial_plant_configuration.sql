@@ -2,7 +2,6 @@
 -- Execute esta migration em um projeto Supabase novo ou controlado.
 
 create extension if not exists pgcrypto;
-
 create or replace function public.set_updated_at()
 returns trigger
 language plpgsql
@@ -12,14 +11,12 @@ begin
   return new;
 end;
 $$;
-
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   display_name text,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now())
 );
-
 create table if not exists public.plants (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
@@ -32,7 +29,6 @@ create table if not exists public.plants (
   deleted_at timestamptz,
   constraint plants_popular_name_not_blank check (length(trim(popular_name)) > 0)
 );
-
 create table if not exists public.plant_care_configs (
   id uuid primary key default gen_random_uuid(),
   plant_id uuid not null unique references public.plants(id) on delete cascade,
@@ -65,7 +61,6 @@ create table if not exists public.plant_care_configs (
   constraint plant_care_configs_manual_safety_check
     check (manual_safety_seconds is null or manual_safety_seconds > 0)
 );
-
 create table if not exists public.irrigation_schedules (
   id uuid primary key default gen_random_uuid(),
   plant_id uuid not null references public.plants(id) on delete cascade,
@@ -86,7 +81,6 @@ create table if not exists public.irrigation_schedules (
   constraint irrigation_schedules_soil_check
     check (soil_humidity_target is null or soil_humidity_target between 0 and 100)
 );
-
 create table if not exists public.irrigation_schedule_times (
   id uuid primary key default gen_random_uuid(),
   schedule_id uuid not null references public.irrigation_schedules(id) on delete cascade,
@@ -99,39 +93,32 @@ create table if not exists public.irrigation_schedule_times (
     check (duration_seconds is null or duration_seconds > 0),
   unique (schedule_id, time_of_day)
 );
-
 create index if not exists plants_user_id_idx on public.plants(user_id);
 create index if not exists plants_active_idx on public.plants(user_id, deleted_at);
 create index if not exists irrigation_schedules_plant_id_idx
   on public.irrigation_schedules(plant_id);
 create index if not exists irrigation_schedule_times_schedule_id_idx
   on public.irrigation_schedule_times(schedule_id, sort_order);
-
 drop trigger if exists profiles_set_updated_at on public.profiles;
 create trigger profiles_set_updated_at
 before update on public.profiles
 for each row execute function public.set_updated_at();
-
 drop trigger if exists plants_set_updated_at on public.plants;
 create trigger plants_set_updated_at
 before update on public.plants
 for each row execute function public.set_updated_at();
-
 drop trigger if exists plant_care_configs_set_updated_at on public.plant_care_configs;
 create trigger plant_care_configs_set_updated_at
 before update on public.plant_care_configs
 for each row execute function public.set_updated_at();
-
 drop trigger if exists irrigation_schedules_set_updated_at on public.irrigation_schedules;
 create trigger irrigation_schedules_set_updated_at
 before update on public.irrigation_schedules
 for each row execute function public.set_updated_at();
-
 drop trigger if exists irrigation_schedule_times_set_updated_at on public.irrigation_schedule_times;
 create trigger irrigation_schedule_times_set_updated_at
 before update on public.irrigation_schedule_times
 for each row execute function public.set_updated_at();
-
 create or replace function public.handle_new_user()
 returns trigger
 language plpgsql
@@ -143,40 +130,31 @@ begin
   return new;
 end;
 $$;
-
 drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created
 after insert on auth.users
 for each row execute function public.handle_new_user();
-
 alter table public.profiles enable row level security;
 alter table public.plants enable row level security;
 alter table public.plant_care_configs enable row level security;
 alter table public.irrigation_schedules enable row level security;
 alter table public.irrigation_schedule_times enable row level security;
-
 create policy profiles_select_own on public.profiles
 for select to authenticated using (id = auth.uid());
-
 create policy profiles_update_own on public.profiles
 for update to authenticated using (id = auth.uid()) with check (id = auth.uid());
-
 create policy plants_select_own on public.plants
 for select to authenticated
 using (user_id = auth.uid() and deleted_at is null);
-
 create policy plants_insert_own on public.plants
 for insert to authenticated
 with check (user_id = auth.uid());
-
 create policy plants_update_own on public.plants
 for update to authenticated
 using (user_id = auth.uid()) with check (user_id = auth.uid());
-
 create policy plants_delete_own on public.plants
 for delete to authenticated
 using (user_id = auth.uid());
-
 create policy plant_care_configs_select_own on public.plant_care_configs
 for select to authenticated
 using (exists (
@@ -185,7 +163,6 @@ using (exists (
     and p.user_id = auth.uid()
     and p.deleted_at is null
 ));
-
 create policy plant_care_configs_insert_own on public.plant_care_configs
 for insert to authenticated
 with check (exists (
@@ -193,7 +170,6 @@ with check (exists (
   where p.id = plant_care_configs.plant_id
     and p.user_id = auth.uid()
 ));
-
 create policy plant_care_configs_update_own on public.plant_care_configs
 for update to authenticated
 using (exists (
@@ -204,14 +180,12 @@ with check (exists (
   select 1 from public.plants p
   where p.id = plant_care_configs.plant_id and p.user_id = auth.uid()
 ));
-
 create policy plant_care_configs_delete_own on public.plant_care_configs
 for delete to authenticated
 using (exists (
   select 1 from public.plants p
   where p.id = plant_care_configs.plant_id and p.user_id = auth.uid()
 ));
-
 create policy irrigation_schedules_all_own on public.irrigation_schedules
 for all to authenticated
 using (exists (
@@ -225,7 +199,6 @@ with check (exists (
   where p.id = irrigation_schedules.plant_id
     and p.user_id = auth.uid()
 ));
-
 create policy irrigation_schedule_times_all_own on public.irrigation_schedule_times
 for all to authenticated
 using (exists (

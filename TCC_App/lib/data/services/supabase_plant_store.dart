@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class ScheduleTimeInput {
@@ -18,14 +20,36 @@ class ScheduleTimeInput {
   final double soilHumidityTarget;
 }
 
+class PlantModeConfiguration {
+  const PlantModeConfiguration({
+    required this.frequencyDays,
+    required this.scheduleTimes,
+    this.finishMode = 'duration',
+    this.durationSeconds = 30,
+    this.soilTrigger = 35,
+    this.soilHumidityTarget = 50,
+  });
+
+  final int frequencyDays;
+  final List<ScheduleTimeInput> scheduleTimes;
+  final String finishMode;
+  final int durationSeconds;
+  final double soilTrigger;
+  final double soilHumidityTarget;
+}
+
 class SupabasePlantRecord {
   const SupabasePlantRecord({
     required this.id,
     required this.name,
+    this.scientificName = '',
+    this.photoPath,
     required this.mode,
     required this.valve2Mode,
     required this.frequencyDays,
     required this.scheduleTimes,
+    required this.programmedConfiguration,
+    required this.intelligentConfiguration,
     this.finishMode = 'duration',
     this.durationSeconds = 30,
     this.soilTrigger = 35,
@@ -38,10 +62,14 @@ class SupabasePlantRecord {
 
   final String id;
   final String name;
+  final String scientificName;
+  final String? photoPath;
   final String mode;
   final String valve2Mode;
   final String frequencyDays;
   final List<ScheduleTimeInput> scheduleTimes;
+  final PlantModeConfiguration programmedConfiguration;
+  final PlantModeConfiguration intelligentConfiguration;
   final String finishMode;
   final int durationSeconds;
   final double soilTrigger;
@@ -60,7 +88,7 @@ class SupabasePlantStore {
   Future<List<SupabasePlantRecord>> listPlants() async {
     final plants = await client
         .from('plants')
-        .select('id, popular_name')
+        .select('id, popular_name, scientific_name, photo_path')
         .order('created_at');
     final care = await client
         .from('plant_care_configs')
@@ -72,7 +100,7 @@ class SupabasePlantStore {
         .from('irrigation_schedules')
         .select(
           'id, plant_id, frequency_days, finish_mode, duration_seconds, '
-          'soil_humidity_target',
+          'soil_humidity_target, configuration_mode',
         );
     final scheduleIds = [for (final row in schedules) row['id'] as String];
     final scheduleTimes = scheduleIds.isEmpty
@@ -102,58 +130,85 @@ class SupabasePlantStore {
     final careByPlant = <String, Map<String, dynamic>>{
       for (final row in care) row['plant_id'] as String: row,
     };
-    final scheduleByPlant = <String, Map<String, dynamic>>{
-      for (final row in schedules) row['plant_id'] as String: row,
-    };
+    final scheduleByPlantMode = <String, Map<String, Map<String, dynamic>>>{};
+    for (final row in schedules) {
+      final plantId = row['plant_id'] as String;
+      final mode = row['configuration_mode']?.toString() ?? 'programmed';
+      (scheduleByPlantMode[plantId] ??= {})[mode] = row;
+    }
+
+    PlantModeConfiguration configurationFrom(Map<String, dynamic>? schedule) {
+      if (schedule == null) {
+        return const PlantModeConfiguration(
+          frequencyDays: 1,
+          scheduleTimes: [],
+        );
+      }
+      final scheduleId = schedule['id'] as String;
+      final times = timesBySchedule[scheduleId] ?? const <ScheduleTimeInput>[];
+      return PlantModeConfiguration(
+        frequencyDays: (schedule['frequency_days'] as num?)?.toInt() ?? 1,
+        scheduleTimes: times,
+        finishMode: schedule['finish_mode'] as String? ?? 'duration',
+        durationSeconds: (schedule['duration_seconds'] as num?)?.toInt() ?? 30,
+        soilTrigger: times.isEmpty ? 35 : times.first.soilTrigger,
+        soilHumidityTarget:
+            (schedule['soil_humidity_target'] as num?)?.toDouble() ??
+            (times.isEmpty ? 50 : times.first.soilHumidityTarget),
+      );
+    }
 
     return [
       for (final row in plants)
-        SupabasePlantRecord(
-          id: row['id'] as String,
-          name: row['popular_name'] as String,
-          mode: _displayMode(
-            careByPlant[row['id'] as String]?['irrigation_mode'],
-          ),
-          valve2Mode: _displayValve(
-            careByPlant[row['id'] as String]?['valve_2_mode'],
-          ),
-          frequencyDays:
-              '${scheduleByPlant[row['id'] as String]?['frequency_days'] ?? 1}',
-          scheduleTimes:
-              timesBySchedule[scheduleByPlant[row['id'] as String]?['id']
-                  as String?] ??
-              const [],
-          finishMode:
-              scheduleByPlant[row['id'] as String]?['finish_mode'] as String? ??
-              'duration',
-          durationSeconds:
-              (scheduleByPlant[row['id'] as String]?['duration_seconds']
-                  as int?) ??
+        () {
+          final plantId = row['id'] as String;
+          final programmed = configurationFrom(
+            scheduleByPlantMode[plantId]?['programmed'],
+          );
+          final intelligent = configurationFrom(
+            scheduleByPlantMode[plantId]?['intelligent'],
+          );
+          final intelligentWithFallback =
+              scheduleByPlantMode[plantId]?['intelligent'] == null
+              ? programmed
+              : intelligent;
+          final mode = _displayMode(careByPlant[plantId]?['irrigation_mode']);
+          final active = mode == 'Inteligente'
+              ? intelligentWithFallback
+              : programmed;
+          return SupabasePlantRecord(
+            id: plantId,
+            name: row['popular_name'] as String,
+            scientificName: row['scientific_name'] as String? ?? '',
+            photoPath: row['photo_path'] as String?,
+            mode: mode,
+            valve2Mode: _displayValve(careByPlant[plantId]?['valve_2_mode']),
+            frequencyDays: '${active.frequencyDays}',
+            scheduleTimes: active.scheduleTimes,
+            programmedConfiguration: programmed,
+            intelligentConfiguration: intelligentWithFallback,
+            finishMode: active.finishMode,
+            durationSeconds: active.durationSeconds,
+            soilTrigger: active.scheduleTimes.isEmpty
+                ? _number(
+                    careByPlant[plantId]?['soil_trigger'],
+                    active.soilTrigger,
+                  )
+                : active.soilTrigger,
+            lightIdeal: _number(careByPlant[plantId]?['light_min'], 60),
+            soilHumidityTarget: active.soilHumidityTarget,
+            manualAutomaticStop:
+                careByPlant[plantId]?['manual_auto_stop'] as bool? ?? true,
+            manualDuration: _number(
+              careByPlant[plantId]?['manual_duration_seconds'],
               30,
-          soilTrigger: _number(
-            careByPlant[row['id'] as String]?['soil_trigger'],
-            35,
-          ),
-          lightIdeal: _number(
-            careByPlant[row['id'] as String]?['light_min'],
-            60,
-          ),
-          soilHumidityTarget: _number(
-            scheduleByPlant[row['id'] as String]?['soil_humidity_target'],
-            50,
-          ),
-          manualAutomaticStop:
-              careByPlant[row['id'] as String]?['manual_auto_stop'] as bool? ??
-              true,
-          manualDuration: _number(
-            careByPlant[row['id'] as String]?['manual_duration_seconds'],
-            30,
-          ),
-          manualSafetyTime: _number(
-            careByPlant[row['id'] as String]?['manual_safety_seconds'],
-            120,
-          ),
-        ),
+            ),
+            manualSafetyTime: _number(
+              careByPlant[plantId]?['manual_safety_seconds'],
+              120,
+            ),
+          );
+        }(),
     ];
   }
 
@@ -204,6 +259,7 @@ class SupabasePlantStore {
   Future<void> saveConfiguration({
     required String plantId,
     required String mode,
+    String? configurationMode,
     required String valve2Mode,
     required int frequencyDays,
     String finishMode = 'duration',
@@ -216,6 +272,9 @@ class SupabasePlantStore {
     int manualDuration = 30,
     int manualSafetyTime = 120,
   }) async {
+    final storedConfigurationMode =
+        configurationMode ??
+        (mode == 'Inteligente' ? 'intelligent' : 'programmed');
     await client.from('plant_care_configs').upsert({
       'plant_id': plantId,
       'irrigation_mode': _databaseMode(mode),
@@ -229,6 +288,7 @@ class SupabasePlantStore {
     final schedule = {
       'plant_id': plantId,
       'frequency_days': frequencyDays,
+      'configuration_mode': storedConfigurationMode,
       'times_per_day': scheduleTimes.isEmpty
           ? 1
           : scheduleTimes.length.clamp(1, 6),
@@ -243,6 +303,7 @@ class SupabasePlantStore {
         .from('irrigation_schedules')
         .select('id')
         .eq('plant_id', plantId)
+        .eq('configuration_mode', storedConfigurationMode)
         .maybeSingle();
     late final String scheduleId;
     if (existingSchedule == null) {
@@ -292,6 +353,45 @@ class SupabasePlantStore {
         .eq('id', plantId);
   }
 
+  Future<void> updateIdentification({
+    required String plantId,
+    String? popularName,
+    String? scientificName,
+    bool aiIdentified = true,
+  }) async {
+    final values = <String, dynamic>{'ai_identified': aiIdentified};
+    if (popularName != null) values['popular_name'] = popularName;
+    if (scientificName != null) values['scientific_name'] = scientificName;
+    await client.from('plants').update(values).eq('id', plantId);
+  }
+
+  Future<String> uploadPlantPhoto({
+    required String plantId,
+    required String localPath,
+  }) async {
+    final file = File(localPath);
+    final extension = localPath.toLowerCase().split('.').last;
+    final contentType = switch (extension) {
+      'png' => 'image/png',
+      'webp' => 'image/webp',
+      _ => 'image/jpeg',
+    };
+    final objectPath =
+        '${client.auth.currentUser!.id}/$plantId/${DateTime.now().millisecondsSinceEpoch}.$extension';
+    await client.storage
+        .from('plant-photos')
+        .upload(
+          objectPath,
+          file,
+          fileOptions: FileOptions(contentType: contentType, upsert: true),
+        );
+    await client
+        .from('plants')
+        .update({'photo_path': objectPath, 'ai_identified': true})
+        .eq('id', plantId);
+    return objectPath;
+  }
+
   Future<void> deletePlant(String plantId) async {
     await client.from('plants').delete().eq('id', plantId);
   }
@@ -311,9 +411,7 @@ class SupabasePlantStore {
     _ => 'Inteligente',
   };
 
-  static String _databaseValve(String mode) =>
-      mode == 'Microaspersão' ? 'micro_sprinkler' : 'drip';
+  static String _databaseValve(String mode) => 'drip';
 
-  static String _displayValve(Object? mode) =>
-      mode == 'micro_sprinkler' ? 'Microaspersão' : 'Gotejamento';
+  static String _displayValve(Object? mode) => 'Inundação';
 }

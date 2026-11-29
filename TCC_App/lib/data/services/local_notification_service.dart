@@ -12,7 +12,7 @@ class LocalNotificationService {
     if (_initialized) return;
     tz.initializeTimeZones();
     const settings = InitializationSettings(
-      android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+      android: AndroidInitializationSettings('ecoflow_notification_icon'),
     );
     await _plugin.initialize(settings: settings);
     final android = _plugin.resolvePlatformSpecificImplementation<
@@ -37,6 +37,7 @@ class LocalNotificationService {
           'irrigacao_alertas',
           'Alertas de irrigação',
           channelDescription: 'Alertas das plantas e do sistema de irrigação',
+          icon: 'ecoflow_notification_icon',
           importance: Importance.high,
           priority: Priority.high,
         ),
@@ -74,6 +75,7 @@ class LocalNotificationService {
           'irrigacao_agendada',
           'Lembretes de irrigação',
           channelDescription: 'Lembretes agendados das plantas',
+          icon: 'ecoflow_notification_icon',
           importance: Importance.defaultImportance,
         ),
       ),

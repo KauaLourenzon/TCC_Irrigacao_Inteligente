@@ -49,7 +49,7 @@ class SupabaseAuthGate extends StatelessWidget {
       builder: (context, snapshot) {
         final session = snapshot.data?.session ?? auth.currentSession;
         if (session == null) return const AuthScreen();
-        return MockAppShell(useSupabase: true, key: ValueKey(session.user.id));
+        return MockAppShell(key: ValueKey(session.user.id));
       },
     );
   }

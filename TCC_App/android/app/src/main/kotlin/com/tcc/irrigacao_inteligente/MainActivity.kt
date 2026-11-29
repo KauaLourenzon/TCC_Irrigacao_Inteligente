@@ -29,10 +29,14 @@ class MainActivity : FlutterActivity() {
 
     private fun bindProcessToWifi(): Boolean {
         val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val wifiNetwork = connectivity.allNetworks.firstOrNull { network ->
+        val isWifi = { network: android.net.Network ->
             connectivity.getNetworkCapabilities(network)
                 ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        } ?: return false
+        }
+        val wifiNetwork = connectivity.activeNetwork?.takeIf(isWifi)
+            ?: connectivity.allNetworks.firstOrNull(isWifi)
+            ?: return false
         return connectivity.bindProcessToNetwork(wifiNetwork)
     }
+
 }

@@ -15,10 +15,8 @@ begin
   return new;
 end;
 $$;
-
 drop trigger if exists disable_dry_soil_notification_trigger
 on public.plant_care_configs;
-
 create trigger disable_dry_soil_notification_trigger
 after insert or update of irrigation_mode on public.plant_care_configs
 for each row

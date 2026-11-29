@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../data/services/supabase_plant_store.dart';
+import '../../data/services/ai_plant_service.dart';
 import '../../data/services/supabase_history_store.dart';
 import '../../data/services/supabase_notification_store.dart';
 import '../../data/services/esp32_local_service.dart';
@@ -17,6 +20,7 @@ const _greenDark = Color(0xFF003F32);
 const _mint = Color(0xFFE7F6EC);
 const _background = Color(0xFFF7FAF5);
 const _showWaterAlert = false;
+const _valve2DisplayName = 'Inundação';
 
 // ignore: library_private_types_in_public_api
 void showNotificationDrawer(
@@ -82,27 +86,6 @@ class _NotificationDrawer extends StatefulWidget {
 
 class _NotificationDrawerState extends State<_NotificationDrawer> {
   late final notifications = widget.initialNotifications;
-  final legacyNotifications = <AppNotification>[
-    AppNotification(
-      title: 'Irrigação concluída',
-      message: 'A Válvula 2 foi encerrada com sucesso.',
-      time: 'Hoje, 07:00',
-      icon: Icons.check_circle_outline,
-    ),
-    AppNotification(
-      title: 'Solo seco',
-      message: 'A umidade do solo está abaixo do limite configurado.',
-      time: 'Ontem, 18:00',
-      icon: Icons.water_drop_outlined,
-    ),
-    AppNotification(
-      title: 'Atenção ao reservatório',
-      message: 'O nível de água está baixo.',
-      time: 'Ontem, 12:20',
-      icon: Icons.warning_amber_rounded,
-      critical: true,
-    ),
-  ];
 
   @override
   Widget build(BuildContext context) => SafeArea(
@@ -192,17 +175,14 @@ class _NotificationDrawerState extends State<_NotificationDrawer> {
 }
 
 class MockAppShell extends StatefulWidget {
-  const MockAppShell({this.useSupabase = true, super.key});
-
-  final bool useSupabase;
+  const MockAppShell({super.key});
 
   @override
   State<MockAppShell> createState() => _MockAppShellState();
 }
 
 class _MockAppShellState extends State<MockAppShell> {
-  static const _plantsStorageKey = 'mock_plants_v2';
-  static const _irrigationModeStorageKey = 'mock_irrigation_mode';
+  static const double _configuredVemlMaxLux = 3775;
   static const _notificationsStorageKey = 'app_notifications_v1';
   bool isLoading = true;
   bool isAddingPlant = false;
@@ -210,7 +190,9 @@ class _MockAppShellState extends State<MockAppShell> {
   int selectedIndex = 0;
   String plantName = '';
   String irrigationMode = 'Inteligente';
-  String valve2Mode = 'Gotejamento';
+  String pendingScientificName = '';
+  String? pendingImagePath;
+  String valve2Mode = _valve2DisplayName;
   String pendingFrequency = '1';
   String pendingFinishMode = 'Duração';
   int pendingDurationSeconds = 30;
@@ -223,6 +205,8 @@ class _MockAppShellState extends State<MockAppShell> {
   final plantValve2Modes = <String, String>{};
   final plantFrequencies = <String, String>{};
   final plantScheduleTimes = <String, List<ScheduleTimeInput>>{};
+  final plantModeConfigurations =
+      <String, Map<String, PlantModeConfiguration>>{};
   final plantFinishModes = <String, String>{};
   final plantDurations = <String, int>{};
   final plantSoilTriggers = <String, double>{};
@@ -239,6 +223,12 @@ class _MockAppShellState extends State<MockAppShell> {
   Timer? esp32TelemetryTimer;
   SensorReading? latestEsp32Reading;
   bool esp32Online = false;
+  bool esp32TelemetryRequestInProgress = false;
+  int esp32ConsecutiveFailures = 0;
+  DateTime? lastEsp32TelemetryAt;
+  DateTime? lastEsp32DiscoveryAt;
+  bool bmeSensorOk = true;
+  bool vemlSensorOk = true;
   String? esp32BaseUrl;
   String esp32WifiName = '';
   int? activeValve;
@@ -248,21 +238,21 @@ class _MockAppShellState extends State<MockAppShell> {
   int? lastEsp32EventId;
   bool _programmedIrrigationNotification = false;
   bool hasReceivedFirstTelemetry = false;
+  bool offlineQueueProcessing = false;
+  final processedOfflineQueueIds = <String>{};
   DateTime? lastReadingSavedAt;
   int? lastKnownValve;
   final liveReadings = <SensorReadingRecord>[];
   final liveEvents = <IrrigationEventRecord>[];
+  final historyScrollController = ScrollController();
 
   @override
   void initState() {
     super.initState();
-    if (widget.useSupabase) {
-      plantStore = SupabasePlantStore(Supabase.instance.client);
-      historyStore = SupabaseHistoryStore(Supabase.instance.client);
-      notificationStore = SupabaseNotificationStore(Supabase.instance.client);
-    }
+    plantStore = SupabasePlantStore(Supabase.instance.client);
+    historyStore = SupabaseHistoryStore(Supabase.instance.client);
+    notificationStore = SupabaseNotificationStore(Supabase.instance.client);
     _loadPlants();
-    _loadManualSettings();
     _loadAppNotifications();
     _startEsp32TelemetryPolling();
   }
@@ -288,51 +278,6 @@ class _MockAppShellState extends State<MockAppShell> {
     }
     if (!mounted) return;
     setState(() => appNotifications.addAll(loaded));
-  }
-
-  Future<void> _loadManualSettings() async {
-    final preferences = await SharedPreferences.getInstance();
-    final automatic = _decodeConfigurationMap(
-      preferences.getString('mock_manual_automatic_stop'),
-    );
-    final durations = _decodeConfigurationMap(
-      preferences.getString('mock_manual_durations'),
-    );
-    final safetyTimes = _decodeConfigurationMap(
-      preferences.getString('mock_manual_safety_times'),
-    );
-    if (!mounted) return;
-    setState(() {
-      plantManualAutomaticStop.addAll(
-        automatic.map((key, value) => MapEntry(key, value != 'false')),
-      );
-      plantManualDurations.addAll(
-        durations.map(
-          (key, value) => MapEntry(key, double.tryParse(value) ?? 30),
-        ),
-      );
-      plantManualSafetyTimes.addAll(
-        safetyTimes.map(
-          (key, value) => MapEntry(key, double.tryParse(value) ?? 120),
-        ),
-      );
-    });
-  }
-
-  Future<void> _persistManualSettings() async {
-    final preferences = await SharedPreferences.getInstance();
-    await preferences.setString(
-      'mock_manual_automatic_stop',
-      jsonEncode(plantManualAutomaticStop),
-    );
-    await preferences.setString(
-      'mock_manual_durations',
-      jsonEncode(plantManualDurations),
-    );
-    await preferences.setString(
-      'mock_manual_safety_times',
-      jsonEncode(plantManualSafetyTimes),
-    );
   }
 
   Future<void> _persistAppNotifications() async {
@@ -388,16 +333,39 @@ class _MockAppShellState extends State<MockAppShell> {
     );
   }
 
-  Future<void> _refreshEsp32Telemetry() async {
-    try {
+  Future<String> _resolveEsp32BaseUrl() async {
+    final now = DateTime.now();
+    final shouldDiscover =
+        esp32BaseUrl == null ||
+        (esp32ConsecutiveFailures >= 3 &&
+            (lastEsp32DiscoveryAt == null ||
+                now.difference(lastEsp32DiscoveryAt!) >=
+                    const Duration(seconds: 15)));
+    if (shouldDiscover) {
+      lastEsp32DiscoveryAt = now;
       await esp32Service.bindToWifiNetwork();
       final discovered = await esp32Service.discoverByMdns(
         timeout: const Duration(seconds: 2),
       );
-      final baseUrl = discovered ?? esp32BaseUrl ?? 'http://192.168.4.1';
+      if (discovered != null) return discovered;
+    }
+    return esp32BaseUrl ?? 'http://192.168.4.1';
+  }
+
+  Future<void> _refreshEsp32Telemetry() async {
+    if (esp32TelemetryRequestInProgress) return;
+    esp32TelemetryRequestInProgress = true;
+    try {
+      final baseUrl = await _resolveEsp32BaseUrl();
       final payload = await esp32Service.telemetry(baseUrl: baseUrl);
       final sensors = payload['sensores'];
       if (sensors is! Map) throw const FormatException('Sensores ausentes');
+      final bmeOk = sensors['bme280_ok'] is bool
+          ? sensors['bme280_ok'] == true
+          : true;
+      final vemlOk = sensors['veml7700_ok'] is bool
+          ? sensors['veml7700_ok'] == true
+          : true;
       final reading = SensorReading(
         soilMoisture: _telemetryDouble(sensors['umidade_solo']),
         temperature: _telemetryDouble(sensors['temperatura']),
@@ -435,27 +403,39 @@ class _MockAppShellState extends State<MockAppShell> {
           eventValve: eventValve,
         );
       }
-      await _evaluateSensorNotifications(reading);
+      await _evaluateSensorNotifications(reading, bmeOk: bmeOk, vemlOk: vemlOk);
       await _persistEsp32Reading(
         reading,
         payload['device_id']?.toString() ?? '',
       );
+      esp32ConsecutiveFailures = 0;
+      lastEsp32TelemetryAt = DateTime.now();
       if (!mounted) return;
       setState(() {
         esp32BaseUrl = baseUrl;
         esp32WifiName = payload['wifi_ssid']?.toString() ?? esp32WifiName;
         latestEsp32Reading = reading;
         esp32Online = true;
+        bmeSensorOk = bmeOk;
+        vemlSensorOk = vemlOk;
         _hasSeenEsp32Online = true;
         activeValve =
             irrigationActive && (reportedValve == 1 || reportedValve == 2)
             ? reportedValve
             : null;
       });
+      unawaited(_drainEsp32OfflineQueue(baseUrl));
     } catch (_) {
+      esp32ConsecutiveFailures++;
+      if (mounted) setState(() {});
+      if (esp32ConsecutiveFailures < 3) return;
       if (!mounted) return;
       final wasOnline = esp32Online && _hasSeenEsp32Online;
-      setState(() => esp32Online = false);
+      setState(() {
+        esp32Online = false;
+        bmeSensorOk = false;
+        vemlSensorOk = false;
+      });
       if (wasOnline) {
         await _addAppNotification(
           title: 'ESP32 desconectado',
@@ -469,6 +449,8 @@ class _MockAppShellState extends State<MockAppShell> {
           body: 'A conexão com o dispositivo foi perdida.',
         );
       }
+    } finally {
+      esp32TelemetryRequestInProgress = false;
     }
   }
 
@@ -504,6 +486,88 @@ class _MockAppShellState extends State<MockAppShell> {
     }
   }
 
+  Future<void> _drainEsp32OfflineQueue(String baseUrl) async {
+    if (offlineQueueProcessing || historyStore == null) return;
+    final plantId = plantIds[plantName];
+    if (plantId == null) return;
+    offlineQueueProcessing = true;
+    try {
+      final items = await esp32Service.offlineQueue(
+        baseUrl: baseUrl,
+        limit: 20,
+      );
+      if (items.isEmpty) return;
+      final confirmed = <String>[];
+      for (final item in items) {
+        try {
+          if (item.id.isEmpty) continue;
+          if (processedOfflineQueueIds.contains(item.id)) {
+            confirmed.add(item.id);
+            continue;
+          }
+          final body = jsonDecode(item.body);
+          if (body is! Map) continue;
+          if (item.type == 'telemetria') {
+            final sensors = body['sensores'];
+            if (sensors is! Map) continue;
+            final record = SensorReadingRecord(
+              soilMoisture: _telemetryDouble(sensors['umidade_solo']),
+              temperature: _telemetryDouble(sensors['temperatura']),
+              airHumidity: _telemetryDouble(sensors['umidade_ar']),
+              illuminance: _telemetryDouble(sensors['luminosidade']),
+              recordedAt: _queueTimestamp(body['timestamp']),
+            );
+            await historyStore!.insertReading(
+              plantId: plantId,
+              deviceId: body['device_id']?.toString() ?? '',
+              reading: record,
+              sourceId: item.id,
+            );
+          } else if (item.type == 'evento') {
+            final event = body['evento']?.toString() ?? '';
+            if (event.contains('finalizada') ||
+                event.contains('cancelada') ||
+                event == 'irrigacao_bloqueada_sem_agua') {
+              await _handleEsp32Event(
+                event,
+                eventStartedAt: (body['inicio'] as num?)?.toInt(),
+                eventDuration: (body['duracao'] as num?)?.toInt(),
+                eventValve: (body['valvula'] as num?)?.toInt(),
+                sourceId: item.id,
+                eventDeviceId: body['device_id']?.toString(),
+              );
+            }
+          }
+          processedOfflineQueueIds.add(item.id);
+          if (processedOfflineQueueIds.length > 2048) {
+            processedOfflineQueueIds.remove(processedOfflineQueueIds.first);
+          }
+          confirmed.add(item.id);
+        } catch (_) {
+          // Mantém o item na fila para uma nova tentativa.
+        }
+      }
+      if (confirmed.isNotEmpty) {
+        await esp32Service.acknowledgeOfflineQueue(
+          baseUrl: baseUrl,
+          ids: confirmed,
+        );
+      }
+    } catch (error) {
+      debugPrint('Falha ao processar fila offline do ESP32: $error');
+    } finally {
+      offlineQueueProcessing = false;
+    }
+  }
+
+  DateTime _queueTimestamp(Object? value) {
+    final seconds = value is num ? value.toInt() : 0;
+    if (seconds > 100000) {
+      return DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
+    }
+    return DateTime.now();
+  }
+
   final _sensorNotificationStates = <String, bool>{};
 
   Future<PlantNotificationPreferences>
@@ -519,21 +583,36 @@ class _MockAppShellState extends State<MockAppShell> {
     }
   }
 
-  Future<void> _evaluateSensorNotifications(SensorReading reading) async {
+  Future<void> _evaluateSensorNotifications(
+    SensorReading reading, {
+    required bool bmeOk,
+    required bool vemlOk,
+  }) async {
     final preferences = await _loadTelemetryNotificationPreferences();
     final isManual = irrigationMode == 'Manual';
-    final lightPercentage = (reading.illuminance / 10000 * 100).clamp(
+    final lightPercentage =
+        (reading.illuminance / _MockAppShellState._configuredVemlMaxLux * 100)
+            .clamp(0.0, 100.0);
+    final idealLight = plantLightIdeals[plantName] ?? 60;
+    final insufficientLightLimit = preferences.insufficientLightLimit.clamp(
       0.0,
       100.0,
     );
-    final idealLight = plantLightIdeals[plantName] ?? 60;
+    final hour = DateTime.now().hour;
+    final lightNotificationsAllowed = hour >= 5 && hour < 17;
     final conditions = <String, bool>{
       'light_excess':
+          lightNotificationsAllowed &&
+          vemlOk &&
           preferences.excessiveLight &&
           lightPercentage > preferences.excessiveLightLimit,
       'light_insufficient':
-          preferences.insufficientLight && lightPercentage < idealLight,
+          lightNotificationsAllowed &&
+          vemlOk &&
+          preferences.insufficientLight &&
+          lightPercentage < idealLight * insufficientLightLimit / 100,
       'thermal':
+          bmeOk &&
           preferences.thermalStress &&
           reading.temperature >= preferences.thermalMax,
       'soil':
@@ -608,6 +687,8 @@ class _MockAppShellState extends State<MockAppShell> {
     int? eventStartedAt,
     int? eventDuration,
     int? eventValve,
+    String? sourceId,
+    String? eventDeviceId,
   }) async {
     final plantId = plantIds[plantName];
     final isTimeFinished = event == 'irrigacao_finalizada_tempo_encerrado';
@@ -696,8 +777,9 @@ class _MockAppShellState extends State<MockAppShell> {
         try {
           await historyStore!.insertEvent(
             plantId: plantId,
-            deviceId: esp32BaseUrl ?? '',
+            deviceId: eventDeviceId ?? esp32BaseUrl ?? '',
             event: record,
+            sourceId: sourceId,
           );
         } catch (_) {
           // O evento local continua visível mesmo sem conexão com o banco.
@@ -710,7 +792,12 @@ class _MockAppShellState extends State<MockAppShell> {
       latestEsp32Reading != null && !latestEsp32Reading!.lowWater;
 
   Future<void> _toggleManualValve(int valve) async {
-    if (!esp32Online || !waterAvailable || esp32BaseUrl == null) return;
+    if (!esp32Online ||
+        esp32ConsecutiveFailures > 0 ||
+        !waterAvailable ||
+        esp32BaseUrl == null) {
+      return;
+    }
     final shouldStop = activeValve == valve;
     final automaticStop = plantManualAutomaticStop[plantName] ?? true;
     final configuredDuration = automaticStop
@@ -752,285 +839,201 @@ class _MockAppShellState extends State<MockAppShell> {
   @override
   void dispose() {
     esp32TelemetryTimer?.cancel();
+    historyScrollController.dispose();
     super.dispose();
   }
 
   Future<void> _loadPlants() async {
-    if (plantStore != null) {
-      // Ao usar o backend real, os dados antigos do protótipo local não
-      // participam mais do fluxo e são removidos do dispositivo.
-      final preferences = await SharedPreferences.getInstance();
-      await Future.wait([
-        preferences.remove(_plantsStorageKey),
-        preferences.remove(_irrigationModeStorageKey),
-        preferences.remove('mock_plant_modes'),
-        preferences.remove('mock_plant_valves'),
-        preferences.remove('mock_plant_frequencies'),
-      ]);
-      try {
-        final loadedRecords = await plantStore!.listPlants();
-        // O seletor usa o nome como valor; nomes repetidos quebram o
-        // DropdownButton. Mantemos apenas o primeiro registro exibido.
-        final uniqueRecords = <String, SupabasePlantRecord>{};
-        for (final record in loadedRecords) {
-          uniqueRecords.putIfAbsent(record.name, () => record);
-        }
-        final records = uniqueRecords.values.toList();
-        if (!mounted) return;
-        setState(() {
-          plantNames
-            ..clear()
-            ..addAll(records.map((record) => record.name));
-          plantIds
-            ..clear()
-            ..addEntries(
-              records.map((record) => MapEntry(record.name, record.id)),
-            );
-          plantModes
-            ..clear()
-            ..addEntries(
-              records.map((record) => MapEntry(record.name, record.mode)),
-            );
-          plantValve2Modes
-            ..clear()
-            ..addEntries(
-              records.map((record) => MapEntry(record.name, record.valve2Mode)),
-            );
-          plantFrequencies
-            ..clear()
-            ..addEntries(
-              records.map(
-                (record) => MapEntry(record.name, record.frequencyDays),
-              ),
-            );
-          plantScheduleTimes
-            ..clear()
-            ..addEntries(
-              records.map(
-                (record) => MapEntry(record.name, record.scheduleTimes),
-              ),
-            );
-          plantManualAutomaticStop
-            ..clear()
-            ..addEntries(
-              records.map(
-                (record) => MapEntry(record.name, record.manualAutomaticStop),
-              ),
-            );
-          plantManualDurations
-            ..clear()
-            ..addEntries(
-              records.map(
-                (record) => MapEntry(record.name, record.manualDuration),
-              ),
-            );
-          plantManualSafetyTimes
-            ..clear()
-            ..addEntries(
-              records.map(
-                (record) => MapEntry(record.name, record.manualSafetyTime),
-              ),
-            );
-          plantFinishModes
-            ..clear()
-            ..addEntries(
-              records.map((record) => MapEntry(record.name, record.finishMode)),
-            );
-          plantDurations
-            ..clear()
-            ..addEntries(
-              records.map(
-                (record) => MapEntry(record.name, record.durationSeconds),
-              ),
-            );
-          plantSoilTriggers
-            ..clear()
-            ..addEntries(
-              records.map(
-                (record) => MapEntry(record.name, record.soilTrigger),
-              ),
-            );
-          plantSoilTargets
-            ..clear()
-            ..addEntries(
-              records.map(
-                (record) => MapEntry(record.name, record.soilHumidityTarget),
-              ),
-            );
-          plantLightIdeals
-            ..clear()
-            ..addEntries(
-              records.map((record) => MapEntry(record.name, record.lightIdeal)),
-            );
-          plantName = plantNames.isEmpty ? '' : plantNames.first;
-          irrigationMode = plantModes[plantName] ?? 'Inteligente';
-          valve2Mode = plantValve2Modes[plantName] ?? 'Gotejamento';
-          isLoading = false;
-        });
-      } catch (error) {
-        if (!mounted) return;
-        setState(() => isLoading = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Erro ao carregar plantas: $error')),
-        );
-      }
-      return;
-    }
-    final preferences = await SharedPreferences.getInstance();
-    // Remove a persistência antiga usada pelos mocks anteriores.
-    await preferences.remove('mock_plants');
-    final savedPlants = preferences.getStringList(_plantsStorageKey) ?? [];
-    final savedIrrigationMode = preferences.getString(
-      _irrigationModeStorageKey,
-    );
-    final savedPlantModes = _decodeConfigurationMap(
-      preferences.getString('mock_plant_modes'),
-    );
-    final savedPlantValves = _decodeConfigurationMap(
-      preferences.getString('mock_plant_valves'),
-    );
-    final savedPlantFrequencies = _decodeConfigurationMap(
-      preferences.getString('mock_plant_frequencies'),
-    );
-    final savedPlantSchedules = _decodeScheduleMap(
-      preferences.getString('mock_plant_schedule_times'),
-    );
-    if (!mounted) return;
-    setState(() {
-      plantNames
-        ..clear()
-        ..addAll(savedPlants.toSet());
-      plantName = plantNames.isEmpty ? '' : plantNames.first;
-      plantModes.addAll(savedPlantModes);
-      plantValve2Modes.addAll(savedPlantValves);
-      plantFrequencies.addAll(savedPlantFrequencies);
-      plantScheduleTimes.addAll(savedPlantSchedules);
-      final selectedMode = plantModes[plantName];
-      final selectedValve = plantValve2Modes[plantName];
-      if (selectedMode != null) irrigationMode = selectedMode;
-      if (selectedValve != null) valve2Mode = selectedValve;
-      if (savedIrrigationMode == 'Manual' ||
-          savedIrrigationMode == 'Programado' ||
-          savedIrrigationMode == 'Inteligente') {
-        irrigationMode = savedIrrigationMode!;
-      }
-      isLoading = false;
-    });
-  }
-
-  Future<void> _savePlants() async {
-    final preferences = await SharedPreferences.getInstance();
-    await preferences.setStringList(_plantsStorageKey, List.of(plantNames));
-  }
-
-  Future<void> _saveIrrigationMode(String mode) async {
-    final preferences = await SharedPreferences.getInstance();
-    await preferences.setString(_irrigationModeStorageKey, mode);
-  }
-
-  Map<String, String> _decodeConfigurationMap(String? value) {
-    if (value == null) return {};
+    // Ao usar o backend real, os dados antigos do protótipo local não
+    // participam mais do fluxo e são removidos do dispositivo.
     try {
-      final decoded = jsonDecode(value);
-      if (decoded is Map) {
-        return decoded.map(
-          (key, value) => MapEntry(key.toString(), value.toString()),
-        );
+      final loadedRecords = await plantStore!.listPlants();
+      // O seletor usa o nome como valor; nomes repetidos quebram o
+      // DropdownButton. Mantemos apenas o primeiro registro exibido.
+      final uniqueRecords = <String, SupabasePlantRecord>{};
+      for (final record in loadedRecords) {
+        uniqueRecords.putIfAbsent(record.name, () => record);
       }
-    } catch (_) {
-      // Dados antigos ou inválidos serão substituídos pelos padrões.
+      final records = uniqueRecords.values.toList();
+      if (!mounted) return;
+      setState(() {
+        plantNames
+          ..clear()
+          ..addAll(records.map((record) => record.name));
+        plantIds
+          ..clear()
+          ..addEntries(
+            records.map((record) => MapEntry(record.name, record.id)),
+          );
+        plantModes
+          ..clear()
+          ..addEntries(
+            records.map((record) => MapEntry(record.name, record.mode)),
+          );
+        plantValve2Modes
+          ..clear()
+          ..addEntries(
+            records.map((record) => MapEntry(record.name, record.valve2Mode)),
+          );
+        plantFrequencies
+          ..clear()
+          ..addEntries(
+            records.map(
+              (record) => MapEntry(record.name, record.frequencyDays),
+            ),
+          );
+        plantScheduleTimes
+          ..clear()
+          ..addEntries(
+            records.map(
+              (record) => MapEntry(record.name, record.scheduleTimes),
+            ),
+          );
+        plantModeConfigurations
+          ..clear()
+          ..addEntries(
+            records.map(
+              (record) => MapEntry(record.name, {
+                'Programado': record.programmedConfiguration,
+                'Inteligente': record.intelligentConfiguration,
+              }),
+            ),
+          );
+        plantManualAutomaticStop
+          ..clear()
+          ..addEntries(
+            records.map(
+              (record) => MapEntry(record.name, record.manualAutomaticStop),
+            ),
+          );
+        plantManualDurations
+          ..clear()
+          ..addEntries(
+            records.map(
+              (record) => MapEntry(record.name, record.manualDuration),
+            ),
+          );
+        plantManualSafetyTimes
+          ..clear()
+          ..addEntries(
+            records.map(
+              (record) => MapEntry(record.name, record.manualSafetyTime),
+            ),
+          );
+        plantFinishModes
+          ..clear()
+          ..addEntries(
+            records.map((record) => MapEntry(record.name, record.finishMode)),
+          );
+        plantDurations
+          ..clear()
+          ..addEntries(
+            records.map(
+              (record) => MapEntry(record.name, record.durationSeconds),
+            ),
+          );
+        plantSoilTriggers
+          ..clear()
+          ..addEntries(
+            records.map((record) => MapEntry(record.name, record.soilTrigger)),
+          );
+        plantSoilTargets
+          ..clear()
+          ..addEntries(
+            records.map(
+              (record) => MapEntry(record.name, record.soilHumidityTarget),
+            ),
+          );
+        plantLightIdeals
+          ..clear()
+          ..addEntries(
+            records.map((record) => MapEntry(record.name, record.lightIdeal)),
+          );
+        plantName = plantNames.isEmpty ? '' : plantNames.first;
+        irrigationMode = plantModes[plantName] ?? 'Inteligente';
+        valve2Mode = _valve2DisplayName;
+        isLoading = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => isLoading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Erro ao carregar plantas: $error')),
+      );
     }
-    return {};
+    return;
   }
 
-  Map<String, List<ScheduleTimeInput>> _decodeScheduleMap(String? value) {
-    if (value == null) return {};
-    try {
-      final decoded = jsonDecode(value);
-      if (decoded is Map) {
-        return decoded.map((key, rawItems) {
-          final items = rawItems is List
-              ? rawItems.whereType<Map>().map((item) {
-                  return ScheduleTimeInput(
-                    timeOfDay: item['time']?.toString() ?? '08:00',
-                    durationSeconds: int.tryParse(
-                      item['duration']?.toString() ?? '',
-                    ),
-                    valve: item['valve']?.toString() ?? 'valve_2',
-                    finishMode: item['finishMode']?.toString() ?? 'duration',
-                    soilTrigger:
-                        double.tryParse(
-                          item['soilTrigger']?.toString() ?? '',
-                        ) ??
-                        35,
-                    soilHumidityTarget:
-                        double.tryParse(
-                          item['soilHumidityTarget']?.toString() ?? '',
-                        ) ??
-                        50,
-                  );
-                }).toList()
-              : <ScheduleTimeInput>[];
-          return MapEntry(key.toString(), items);
-        });
-      }
-    } catch (_) {
-      // Dados antigos ou invÃ¡lidos serÃ£o substituÃ­dos pelos padrÃµes.
-    }
-    return {};
+  PlantModeConfiguration _configurationForMode(String name, String mode) {
+    final configurations = plantModeConfigurations[name];
+    return configurations?[mode] ??
+        configurations?['Programado'] ??
+        const PlantModeConfiguration(frequencyDays: 1, scheduleTimes: []);
   }
 
-  Future<void> _savePlantConfigurations() async {
-    final preferences = await SharedPreferences.getInstance();
-    await preferences.setString('mock_plant_modes', jsonEncode(plantModes));
-    await preferences.setString(
-      'mock_plant_valves',
-      jsonEncode(plantValve2Modes),
+  void _activateModeConfiguration(String name, String mode) {
+    final configuration = _configurationForMode(name, mode);
+    plantFrequencies[name] = configuration.frequencyDays.toString();
+    plantScheduleTimes[name] = List<ScheduleTimeInput>.of(
+      configuration.scheduleTimes,
     );
-    await preferences.setString(
-      'mock_plant_frequencies',
-      jsonEncode(plantFrequencies),
-    );
-    await preferences.setString(
-      'mock_plant_schedule_times',
-      jsonEncode(
-        plantScheduleTimes.map(
-          (plant, schedules) => MapEntry(
-            plant,
-            schedules
-                .map(
-                  (item) => {
-                    'time': item.timeOfDay,
-                    'duration': item.durationSeconds,
-                    'valve': item.valve,
-                    'finishMode': item.finishMode,
-                    'soilTrigger': item.soilTrigger,
-                    'soilHumidityTarget': item.soilHumidityTarget,
-                  },
-                )
-                .toList(),
-          ),
-        ),
-      ),
-    );
+    plantFinishModes[name] = configuration.finishMode;
+    plantDurations[name] = configuration.durationSeconds;
+    plantSoilTriggers[name] = configuration.soilTrigger;
+    plantSoilTargets[name] = configuration.soilHumidityTarget;
+  }
+
+  void _setModeConfiguration(
+    String name,
+    String mode,
+    PlantModeConfiguration configuration,
+  ) {
+    (plantModeConfigurations[name] ??= {})[mode] = configuration;
+    if (plantModes[name] == mode || name == plantName) {
+      _activateModeConfiguration(name, mode);
+    }
   }
 
   Future<void> addPlant(String name) async {
     final normalizedName = name.trim();
     if (normalizedName.isEmpty) return;
-    if (plantStore != null) {
-      if (plantNames.contains(normalizedName)) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Essa planta já está cadastrada.')),
-          );
-        }
-        return;
+    final initialConfiguration = PlantModeConfiguration(
+      frequencyDays: int.tryParse(pendingFrequency) ?? 1,
+      finishMode: pendingFinishMode == 'Umidade' ? 'soil_humidity' : 'duration',
+      durationSeconds: pendingDurationSeconds,
+      soilTrigger: pendingSoilTrigger,
+      soilHumidityTarget: pendingSoilHumidityTarget,
+      scheduleTimes: List<ScheduleTimeInput>.of(pendingScheduleTimes),
+    );
+    if (plantNames.contains(normalizedName)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Essa planta já está cadastrada.')),
+        );
       }
-      final id = await plantStore!.createPlant(
-        name: normalizedName,
+      return;
+    }
+    final id = await plantStore!.createPlant(
+      name: normalizedName,
+      scientificName: pendingScientificName.trim().isEmpty
+          ? null
+          : pendingScientificName.trim(),
+      mode: irrigationMode,
+      valve2Mode: _valve2DisplayName,
+      frequencyDays: int.tryParse(pendingFrequency) ?? 1,
+      finishMode: pendingFinishMode,
+      durationSeconds: pendingDurationSeconds,
+      soilTrigger: pendingSoilTrigger,
+      soilHumidityTarget: pendingSoilHumidityTarget,
+      lightIdeal: pendingLightIdeal,
+      scheduleTimes: pendingScheduleTimes,
+    );
+    for (final storedMode in const ['programmed', 'intelligent']) {
+      await plantStore!.saveConfiguration(
+        plantId: id,
         mode: irrigationMode,
-        valve2Mode: valve2Mode,
+        valve2Mode: _valve2DisplayName,
+        configurationMode: storedMode,
         frequencyDays: int.tryParse(pendingFrequency) ?? 1,
         finishMode: pendingFinishMode,
         durationSeconds: pendingDurationSeconds,
@@ -1039,45 +1042,51 @@ class _MockAppShellState extends State<MockAppShell> {
         lightIdeal: pendingLightIdeal,
         scheduleTimes: pendingScheduleTimes,
       );
-      if (!mounted) return;
-      setState(() {
-        plantNames.add(normalizedName);
-        plantIds[normalizedName] = id;
-        plantName = normalizedName;
-        plantModes[normalizedName] = irrigationMode;
-        plantValve2Modes[normalizedName] = valve2Mode;
-        plantFrequencies[normalizedName] = pendingFrequency;
-        plantScheduleTimes[normalizedName] = pendingScheduleTimes;
-        plantLightIdeals[normalizedName] = pendingLightIdeal;
-        isLoading = false;
-        isAddingPlant = false;
-      });
-      return;
     }
-    setState(() {
-      if (!plantNames.contains(normalizedName)) {
-        plantNames.add(normalizedName);
+    if (pendingImagePath != null && pendingImagePath!.isNotEmpty) {
+      try {
+        await plantStore!.uploadPlantPhoto(
+          plantId: id,
+          localPath: pendingImagePath!,
+        );
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Planta salva, mas a foto não foi enviada: $error'),
+            ),
+          );
+        }
       }
+    }
+    if (notificationStore != null) {
+      await notificationStore!.save(id, const PlantNotificationPreferences());
+    }
+    if (!mounted) return;
+    setState(() {
+      plantNames.add(normalizedName);
+      plantIds[normalizedName] = id;
       plantName = normalizedName;
       plantModes[normalizedName] = irrigationMode;
-      plantValve2Modes[normalizedName] = valve2Mode;
+      plantValve2Modes[normalizedName] = _valve2DisplayName;
       plantFrequencies[normalizedName] = pendingFrequency;
-      plantScheduleTimes[normalizedName] = List<ScheduleTimeInput>.of(
-        pendingScheduleTimes,
-      );
+      plantScheduleTimes[normalizedName] = pendingScheduleTimes;
+      plantModeConfigurations[normalizedName] = {
+        'Programado': initialConfiguration,
+        'Inteligente': initialConfiguration,
+      };
       plantLightIdeals[normalizedName] = pendingLightIdeal;
       isLoading = false;
       isAddingPlant = false;
     });
-    _savePlants();
-    _savePlantConfigurations();
+    return;
   }
 
   void _selectPlant(String name) {
     setState(() {
       plantName = name;
       irrigationMode = plantModes[name] ?? 'Inteligente';
-      valve2Mode = plantValve2Modes[name] ?? 'Gotejamento';
+      valve2Mode = _valve2DisplayName;
     });
   }
 
@@ -1085,27 +1094,40 @@ class _MockAppShellState extends State<MockAppShell> {
     setState(() {
       irrigationMode = mode;
       plantModes[plantName] = mode;
+      _activateModeConfiguration(plantName, mode);
     });
-    _saveIrrigationMode(mode);
-    _savePlantConfigurations();
   }
 
   void _changeValve2(String value) {
     setState(() {
-      valve2Mode = value;
-      plantValve2Modes[plantName] = value;
+      valve2Mode = _valve2DisplayName;
+      plantValve2Modes[plantName] = _valve2DisplayName;
     });
-    _savePlantConfigurations();
   }
 
   void _changeFrequency(String value) {
     setState(() => plantFrequencies[plantName] = value);
-    _savePlantConfigurations();
   }
 
   Future<void> _saveControlConfiguration(
-    IrrigationControlConfiguration configuration,
-  ) async {
+    IrrigationControlConfiguration configuration, {
+    String? scientificName,
+    String? imagePath,
+  }) async {
+    final configurationMode = configuration.mode == 'Inteligente'
+        ? 'Inteligente'
+        : 'Programado';
+    final modeConfiguration = PlantModeConfiguration(
+      frequencyDays: configuration.frequencyDays,
+      finishMode: configuration.finishMode == 'Umidade'
+          ? 'soil_humidity'
+          : 'duration',
+      durationSeconds: configuration.durationSeconds,
+      soilTrigger: configuration.soilTrigger,
+      soilHumidityTarget: configuration.soilHumidityTarget,
+      scheduleTimes: List<ScheduleTimeInput>.of(configuration.scheduleTimes),
+    );
+    _setModeConfiguration(plantName, configurationMode, modeConfiguration);
     plantFrequencies[plantName] = configuration.frequencyDays.toString();
     plantScheduleTimes[plantName] = List<ScheduleTimeInput>.of(
       configuration.scheduleTimes,
@@ -1120,14 +1142,15 @@ class _MockAppShellState extends State<MockAppShell> {
     plantSoilTriggers[plantName] = configuration.soilTrigger;
     plantSoilTargets[plantName] = configuration.soilHumidityTarget;
     plantLightIdeals[plantName] = configuration.lightIdeal;
-    await _savePlantConfigurations();
-    await _persistManualSettings();
     final id = plantIds[plantName];
-    if (plantStore != null && id != null) {
+    if (id != null) {
       await plantStore!.saveConfiguration(
         plantId: id,
         mode: configuration.mode,
-        valve2Mode: configuration.valve2Mode,
+        configurationMode: configurationMode == 'Inteligente'
+            ? 'intelligent'
+            : 'programmed',
+        valve2Mode: _valve2DisplayName,
         frequencyDays: configuration.frequencyDays,
         finishMode: configuration.finishMode,
         durationSeconds: configuration.durationSeconds,
@@ -1139,6 +1162,23 @@ class _MockAppShellState extends State<MockAppShell> {
         manualDuration: configuration.manualDuration.round(),
         manualSafetyTime: configuration.manualSafetyTime.round(),
       );
+      if (scientificName != null || imagePath != null) {
+        await plantStore!.updateIdentification(
+          plantId: id,
+          scientificName: scientificName,
+          aiIdentified: true,
+        );
+        if (imagePath != null && imagePath.isNotEmpty) {
+          try {
+            await plantStore!.uploadPlantPhoto(
+              plantId: id,
+              localPath: imagePath,
+            );
+          } catch (error) {
+            debugPrint('Falha ao enviar foto da planta: $error');
+          }
+        }
+      }
     }
     if (esp32Online && esp32BaseUrl != null) {
       try {
@@ -1163,7 +1203,7 @@ class _MockAppShellState extends State<MockAppShell> {
     'modo': switch (configuration.mode) {
       'Manual' => 'manual',
       'Programado' => 'programado',
-      _ => 'inteligente',
+      _ => 'programado',
     },
     'intervalo_dias': configuration.frequencyDays,
     'manual_desativacao_automatica': configuration.manualAutomaticStop,
@@ -1200,10 +1240,8 @@ class _MockAppShellState extends State<MockAppShell> {
       plantName = newName;
     });
     final id = plantIds[oldName];
-    if (plantStore != null && id != null) {
+    if (id != null) {
       await plantStore!.renamePlant(id, newName);
-    } else {
-      await _savePlants();
     }
   }
 
@@ -1213,7 +1251,7 @@ class _MockAppShellState extends State<MockAppShell> {
     await _saveControlConfiguration(
       IrrigationControlConfiguration(
         mode: configuration.mode,
-        valve2Mode: configuration.valve2Mode,
+        valve2Mode: _valve2DisplayName,
         frequencyDays: configuration.frequencyDays,
         finishMode: configuration.finishMode,
         durationSeconds: configuration.durationSeconds,
@@ -1225,7 +1263,53 @@ class _MockAppShellState extends State<MockAppShell> {
         manualSafetyTime: plantManualSafetyTimes[plantName] ?? 120,
         lightIdeal: configuration.lightIdeal,
       ),
+      scientificName: configuration.scientificName.trim().isEmpty
+          ? null
+          : configuration.scientificName.trim(),
+      imagePath: configuration.imagePath,
     );
+  }
+
+  String? _nextIrrigationLabel() {
+    if (irrigationMode == 'Manual') return null;
+    final schedules = plantScheduleTimes[plantName] ?? const [];
+    if (schedules.isEmpty) return 'Não configurada';
+    final frequency = int.tryParse(plantFrequencies[plantName] ?? '1') ?? 1;
+    final now = DateTime.now();
+    DateTime? next;
+    for (var day = 0; day <= frequency * 2 + 7; day++) {
+      if (day % frequency != 0) continue;
+      for (final schedule in schedules) {
+        final parts = schedule.timeOfDay.split(':');
+        final hour = int.tryParse(parts.first) ?? 0;
+        final minute = int.tryParse(parts.length > 1 ? parts[1] : '0') ?? 0;
+        final candidate = DateTime(
+          now.year,
+          now.month,
+          now.day + day,
+          hour,
+          minute,
+        );
+        if (candidate.isAfter(now) &&
+            (next == null || candidate.isBefore(next))) {
+          next = candidate;
+        }
+      }
+    }
+    if (next == null) return 'Não configurada';
+    final time =
+        '${next.hour.toString().padLeft(2, '0')}:${next.minute.toString().padLeft(2, '0')}';
+    if (next.day == now.day &&
+        next.month == now.month &&
+        next.year == now.year) {
+      return 'Hoje às $time';
+    }
+    if (next.day == now.day + 1 &&
+        next.month == now.month &&
+        next.year == now.year) {
+      return 'Amanhã às $time';
+    }
+    return '${next.day.toString().padLeft(2, '0')}/${next.month.toString().padLeft(2, '0')} às $time';
   }
 
   @override
@@ -1242,7 +1326,7 @@ class _MockAppShellState extends State<MockAppShell> {
         onPlantCreated: addPlant,
         initialPlantName: '',
         skipEspSetup: false,
-        onConfigurationSaved: (configuration) {
+        onConfigurationSaved: (configuration) async {
           setState(() {
             irrigationMode = configuration.mode;
             valve2Mode = configuration.valve2Mode;
@@ -1252,8 +1336,9 @@ class _MockAppShellState extends State<MockAppShell> {
             pendingSoilHumidityTarget = configuration.soilHumidityTarget;
             pendingLightIdeal = configuration.lightIdeal;
             pendingScheduleTimes = configuration.scheduleTimes;
+            pendingScientificName = configuration.scientificName;
+            pendingImagePath = configuration.imagePath;
           });
-          _saveIrrigationMode(configuration.mode);
         },
         onFrequencySaved: (frequency) => pendingFrequency = frequency,
         onCancel: null,
@@ -1274,8 +1359,16 @@ class _MockAppShellState extends State<MockAppShell> {
         initialSoilTrigger: _initialSoilTriggerForPlant(),
         initialSoilHumidityTarget: _initialSoilTargetForPlant(),
         initialLightIdeal: plantLightIdeals[plantName],
+        initialProgrammedConfiguration: _configurationForMode(
+          plantName,
+          'Programado',
+        ),
+        initialIntelligentConfiguration: _configurationForMode(
+          plantName,
+          'Inteligente',
+        ),
         onCancel: () => setState(() => isEditingPlant = false),
-        onConfigurationSaved: (configuration) {
+        onConfigurationSaved: (configuration) async {
           setState(() {
             irrigationMode = configuration.mode;
             valve2Mode = configuration.valve2Mode;
@@ -1284,8 +1377,10 @@ class _MockAppShellState extends State<MockAppShell> {
             pendingSoilTrigger = configuration.soilTrigger;
             pendingSoilHumidityTarget = configuration.soilHumidityTarget;
             pendingScheduleTimes = configuration.scheduleTimes;
+            pendingScientificName = configuration.scientificName;
+            pendingImagePath = configuration.imagePath;
           });
-          _saveWizardConfiguration(configuration);
+          await _saveWizardConfiguration(configuration);
         },
         onFrequencySaved: _changeFrequency,
       );
@@ -1298,7 +1393,12 @@ class _MockAppShellState extends State<MockAppShell> {
         irrigationMode: irrigationMode,
         valve2Mode: valve2Mode,
         latestReading: latestEsp32Reading,
+        bmeSensorOk: bmeSensorOk,
+        vemlSensorOk: vemlSensorOk,
+        nextIrrigation: _nextIrrigationLabel(),
         esp32Online: esp32Online,
+        esp32ConsecutiveFailures: esp32ConsecutiveFailures,
+        lastEsp32TelemetryAt: lastEsp32TelemetryAt,
         waterAvailable: waterAvailable,
         activeValve: activeValve,
         onManualCommand: _toggleManualValve,
@@ -1314,11 +1414,17 @@ class _MockAppShellState extends State<MockAppShell> {
         initialValve2Mode: valve2Mode,
         initialFrequency: plantFrequencies[plantName] ?? '1',
         initialScheduleTimes: plantScheduleTimes[plantName] ?? const [],
+        programmedConfiguration: _configurationForMode(plantName, 'Programado'),
+        intelligentConfiguration: _configurationForMode(
+          plantName,
+          'Inteligente',
+        ),
         initialManualAutomaticStop: plantManualAutomaticStop[plantName] ?? true,
         initialManualDuration: plantManualDurations[plantName] ?? 30,
         initialManualSafetyTime: plantManualSafetyTimes[plantName] ?? 120,
         initialLightIdeal: plantLightIdeals[plantName] ?? 60,
         esp32Online: esp32Online,
+        esp32ConsecutiveFailures: esp32ConsecutiveFailures,
         waterAvailable: waterAvailable,
         activeValve: activeValve,
         onManualCommand: _toggleManualValve,
@@ -1331,12 +1437,14 @@ class _MockAppShellState extends State<MockAppShell> {
         onSave: _saveControlConfiguration,
       ),
       HistoryMockScreen(
+        key: ValueKey<String>('history-$plantName'),
         plantName: plantName,
         plants: plantNames,
         plantId: plantIds[plantName],
         historyStore: historyStore,
         liveReadings: liveReadings,
         liveEvents: liveEvents,
+        scrollController: historyScrollController,
         onPlantSelected: _selectPlant,
         onAddPlant: () => setState(() => isAddingPlant = true),
         onHistoryCleared: () => setState(() => liveEvents.clear()),
@@ -1344,13 +1452,12 @@ class _MockAppShellState extends State<MockAppShell> {
       PlantInfoMockScreen(
         plantName: plantName,
         plantId: plantIds[plantName],
+        plantLightIdeal: plantLightIdeals[plantName] ?? 60,
         irrigationMode: irrigationMode,
         notificationStore: notificationStore,
         historyStore: historyStore,
         onHistoryCleared: () => setState(() => liveEvents.clear()),
-        onSignOut: widget.useSupabase
-            ? () => Supabase.instance.client.auth.signOut()
-            : null,
+        onSignOut: () => Supabase.instance.client.auth.signOut(),
         onEdit: () => setState(() => isEditingPlant = true),
         onRename: _renameSelectedPlant,
         onDelete: _deleteSelectedPlant,
@@ -1380,6 +1487,7 @@ class _MockAppShellState extends State<MockAppShell> {
       final valve = plantValve2Modes.remove(plantName);
       final frequency = plantFrequencies.remove(plantName);
       final scheduleTimes = plantScheduleTimes.remove(plantName);
+      final modeConfigurations = plantModeConfigurations.remove(plantName);
       final finishMode = plantFinishModes.remove(plantName);
       final duration = plantDurations.remove(plantName);
       final soilTrigger = plantSoilTriggers.remove(plantName);
@@ -1390,6 +1498,9 @@ class _MockAppShellState extends State<MockAppShell> {
       if (scheduleTimes != null) {
         plantScheduleTimes[normalized] = scheduleTimes;
       }
+      if (modeConfigurations != null) {
+        plantModeConfigurations[normalized] = modeConfigurations;
+      }
       if (finishMode != null) plantFinishModes[normalized] = finishMode;
       if (duration != null) plantDurations[normalized] = duration;
       if (soilTrigger != null) plantSoilTriggers[normalized] = soilTrigger;
@@ -1398,11 +1509,8 @@ class _MockAppShellState extends State<MockAppShell> {
       plantName = normalized;
     });
     final id = plantIds[normalized];
-    if (plantStore != null && id != null) {
+    if (id != null) {
       await plantStore!.renamePlant(id, normalized);
-    } else {
-      await _savePlants();
-      await _savePlantConfigurations();
     }
   }
 
@@ -1434,6 +1542,7 @@ class _MockAppShellState extends State<MockAppShell> {
       plantValve2Modes.remove(plantName);
       plantFrequencies.remove(plantName);
       plantScheduleTimes.remove(plantName);
+      plantModeConfigurations.remove(plantName);
       plantFinishModes.remove(plantName);
       plantDurations.remove(plantName);
       plantSoilTriggers.remove(plantName);
@@ -1442,15 +1551,12 @@ class _MockAppShellState extends State<MockAppShell> {
       plantName = plantNames.isEmpty ? '' : plantNames.first;
       if (plantName.isNotEmpty) {
         irrigationMode = plantModes[plantName] ?? 'Inteligente';
-        valve2Mode = plantValve2Modes[plantName] ?? 'Gotejamento';
+        valve2Mode = _valve2DisplayName;
       }
       selectedIndex = 0;
     });
-    if (plantStore != null && id != null) {
+    if (id != null) {
       await plantStore!.deletePlant(id);
-    } else {
-      await _savePlants();
-      await _savePlantConfigurations();
     }
   }
 
@@ -1525,10 +1631,12 @@ class PlantSetupWizardScreen extends StatefulWidget {
     this.initialSoilTrigger,
     this.initialSoilHumidityTarget,
     this.initialLightIdeal,
+    this.initialProgrammedConfiguration,
+    this.initialIntelligentConfiguration,
     super.key,
   });
   final Future<void> Function(String) onPlantCreated;
-  final ValueChanged<PlantSetupConfiguration> onConfigurationSaved;
+  final Future<void> Function(PlantSetupConfiguration) onConfigurationSaved;
   final ValueChanged<String> onFrequencySaved;
   final String initialPlantName;
   final bool skipEspSetup;
@@ -1542,6 +1650,8 @@ class PlantSetupWizardScreen extends StatefulWidget {
   final double? initialSoilTrigger;
   final double? initialSoilHumidityTarget;
   final double? initialLightIdeal;
+  final PlantModeConfiguration? initialProgrammedConfiguration;
+  final PlantModeConfiguration? initialIntelligentConfiguration;
 
   @override
   State<PlantSetupWizardScreen> createState() => _PlantSetupWizardScreenState();
@@ -1558,6 +1668,8 @@ class PlantSetupConfiguration {
     required this.soilHumidityTarget,
     required this.lightIdeal,
     required this.scheduleTimes,
+    this.scientificName = '',
+    this.imagePath,
   });
 
   final String mode;
@@ -1569,6 +1681,8 @@ class PlantSetupConfiguration {
   final double soilHumidityTarget;
   final double lightIdeal;
   final List<ScheduleTimeInput> scheduleTimes;
+  final String scientificName;
+  final String? imagePath;
 }
 
 class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
@@ -1576,7 +1690,7 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
   final scientificController = TextEditingController();
   final wifiController = TextEditingController();
   final passwordController = TextEditingController();
-  final wateringTimeController = TextEditingController(text: '08:00');
+  final wateringTimeController = TextEditingController();
   int step = 0;
   bool photoMode = true;
   bool aiSuggestionAccepted = true;
@@ -1586,21 +1700,33 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
   bool wifiSaved = false;
   bool checkingEsp32 = false;
   bool scanningWifi = false;
+  bool selectingPlantImage = false;
+  bool aiAnalyzing = false;
+  bool finishingSetup = false;
+  bool showWifiPassword = false;
+  XFile? selectedPlantImage;
+  int plantImageRevision = 0;
+  AiPlantSuggestion? aiSuggestion;
+  final imagePicker = ImagePicker();
   final esp32Service = Esp32LocalService();
+  late final AiPlantService aiPlantService;
   final scannedWifiNetworks = <Esp32WifiNetwork>[];
   String esp32BaseUrl = 'http://192.168.4.1';
   String selectedWifi = 'Minha Casa 2.4G';
   double light = 60;
-  int wateringFrequency = 2;
+  int wateringFrequency = 0;
   double irrigationDuration = 30;
   double soilTrigger = 35;
   double targetSoilMoisture = 50;
   String irrigationTarget = 'Duração';
-  String valve2Mode = 'Gotejamento';
+  String valve2Mode = _valve2DisplayName;
   bool isEditingIntelligent = false;
-  final scheduleTimes = <String>['08:00', '18:00'];
-  final scheduleDurations = <double>[30, 30];
-  final scheduleValves = <String>['valve_2', 'valve_2'];
+  final scheduleTimes = <String>[];
+  final scheduleDurations = <double>[];
+  final scheduleValves = <String>[];
+  final scheduleFinishModes = <String>[];
+  final scheduleSoilTriggers = <double>[];
+  final scheduleSoilTargets = <double>[];
   String irrigationMode = 'Inteligente';
   int frequencyDays = 1;
   bool manualAutomaticStop = true;
@@ -1610,6 +1736,7 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
   @override
   void initState() {
     super.initState();
+    aiPlantService = AiPlantService(Supabase.instance.client);
     if (widget.initialPlantName.isNotEmpty) {
       popularController.text = widget.initialPlantName;
       photoMode = false;
@@ -1619,7 +1746,7 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
       aiSuggestionAccepted = widget.initialMode == 'Inteligente';
     }
     if (widget.initialValve2Mode != null) {
-      valve2Mode = widget.initialValve2Mode!;
+      valve2Mode = _valve2DisplayName;
     }
     if (widget.initialFrequency != null) {
       frequencyDays = int.tryParse(widget.initialFrequency!) ?? frequencyDays;
@@ -1627,16 +1754,18 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
     if (widget.initialFinishMode != null) {
       irrigationTarget = widget.initialFinishMode == 'soil_humidity'
           ? 'Umidade'
-          : 'DuraÃ§Ã£o';
+          : 'Duração';
     }
     if (widget.initialDurationSeconds != null) {
       irrigationDuration = widget.initialDurationSeconds!.toDouble();
     }
     if (widget.initialSoilTrigger != null) {
-      soilTrigger = widget.initialSoilTrigger!;
+      soilTrigger = widget.initialSoilTrigger!.clamp(10.0, 80.0).toDouble();
     }
     if (widget.initialSoilHumidityTarget != null) {
-      targetSoilMoisture = widget.initialSoilHumidityTarget!;
+      targetSoilMoisture = widget.initialSoilHumidityTarget!
+          .clamp(20.0, 95.0)
+          .toDouble();
     }
     if (widget.initialLightIdeal != null) {
       light = widget.initialLightIdeal!;
@@ -1654,15 +1783,83 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
       scheduleValves
         ..clear()
         ..addAll(initialTimes.map((item) => item.valve));
+      scheduleFinishModes
+        ..clear()
+        ..addAll(initialTimes.map((item) => item.finishMode));
+      scheduleSoilTriggers
+        ..clear()
+        ..addAll(
+          initialTimes.map(
+            (item) => item.soilTrigger.clamp(10.0, 80.0).toDouble(),
+          ),
+        );
+      scheduleSoilTargets
+        ..clear()
+        ..addAll(
+          initialTimes.map(
+            (item) => item.soilHumidityTarget.clamp(20.0, 95.0).toDouble(),
+          ),
+        );
       wateringFrequency = initialTimes.length;
       final first = initialTimes.first;
       irrigationTarget = first.finishMode == 'soil_humidity'
           ? 'Umidade'
-          : 'DuraÃ§Ã£o';
-      soilTrigger = first.soilTrigger;
-      targetSoilMoisture = first.soilHumidityTarget;
+          : 'Duração';
+      soilTrigger = first.soilTrigger.clamp(10.0, 80.0).toDouble();
+      targetSoilMoisture = first.soilHumidityTarget
+          .clamp(20.0, 95.0)
+          .toDouble();
       irrigationDuration = (first.durationSeconds ?? 30).toDouble();
     }
+    final initialModeConfiguration = widget.initialMode == 'Inteligente'
+        ? widget.initialIntelligentConfiguration
+        : widget.initialProgrammedConfiguration;
+    if (initialModeConfiguration != null) {
+      _applyModeConfiguration(initialModeConfiguration);
+    }
+  }
+
+  void _applyModeConfiguration(PlantModeConfiguration configuration) {
+    frequencyDays = configuration.frequencyDays;
+    irrigationTarget = configuration.finishMode == 'soil_humidity'
+        ? 'Umidade'
+        : 'Duração';
+    irrigationDuration = configuration.durationSeconds.toDouble();
+    soilTrigger = configuration.soilTrigger.clamp(10.0, 80.0).toDouble();
+    targetSoilMoisture = configuration.soilHumidityTarget
+        .clamp(20.0, 95.0)
+        .toDouble();
+    scheduleTimes
+      ..clear()
+      ..addAll(configuration.scheduleTimes.map((item) => item.timeOfDay));
+    scheduleDurations
+      ..clear()
+      ..addAll(
+        configuration.scheduleTimes.map(
+          (item) => (item.durationSeconds ?? 30).toDouble(),
+        ),
+      );
+    scheduleValves
+      ..clear()
+      ..addAll(configuration.scheduleTimes.map((item) => item.valve));
+    scheduleFinishModes
+      ..clear()
+      ..addAll(configuration.scheduleTimes.map((item) => item.finishMode));
+    scheduleSoilTriggers
+      ..clear()
+      ..addAll(
+        configuration.scheduleTimes.map(
+          (item) => item.soilTrigger.clamp(10.0, 80.0).toDouble(),
+        ),
+      );
+    scheduleSoilTargets
+      ..clear()
+      ..addAll(
+        configuration.scheduleTimes.map(
+          (item) => item.soilHumidityTarget.clamp(20.0, 95.0).toDouble(),
+        ),
+      );
+    wateringFrequency = configuration.scheduleTimes.length;
   }
 
   @override
@@ -1686,27 +1883,203 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
 
   PlantSetupConfiguration get configuration => PlantSetupConfiguration(
     mode: aiSuggestionAccepted ? 'Inteligente' : irrigationMode,
-    valve2Mode: valve2Mode,
+    valve2Mode: _valve2DisplayName,
     frequencyDays: frequencyDays,
-    finishMode: irrigationTarget,
+    finishMode:
+        scheduleFinishModes.isNotEmpty &&
+            scheduleFinishModes.first == 'soil_humidity'
+        ? 'Umidade'
+        : 'Duração',
     durationSeconds: irrigationDuration.round(),
-    soilTrigger: soilTrigger,
-    soilHumidityTarget: targetSoilMoisture,
+    soilTrigger: scheduleSoilTriggers.isNotEmpty
+        ? scheduleSoilTriggers.first
+        : soilTrigger,
+    soilHumidityTarget: scheduleSoilTargets.isNotEmpty
+        ? scheduleSoilTargets.first
+        : targetSoilMoisture,
     lightIdeal: light,
+    scientificName: scientificController.text.trim(),
+    imagePath: selectedPlantImage?.path,
     scheduleTimes: [
       for (var index = 0; index < scheduleTimes.length; index++)
         ScheduleTimeInput(
           timeOfDay: scheduleTimes[index],
           durationSeconds: scheduleDurations[index].round(),
-          finishMode: irrigationTarget == 'Umidade'
-              ? 'soil_humidity'
-              : 'duration',
-          soilTrigger: soilTrigger,
-          soilHumidityTarget: targetSoilMoisture,
+          finishMode: scheduleFinishModes[index],
+          soilTrigger: scheduleSoilTriggers[index],
+          soilHumidityTarget: scheduleSoilTargets[index],
           valve: scheduleValves[index],
         ),
     ],
   );
+
+  Future<void> _pickPlantImage() async {
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Wrap(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined),
+              title: const Text('Tirar foto'),
+              onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Escolher da galeria'),
+              onTap: () => Navigator.pop(sheetContext, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source == null) return;
+    setState(() => selectingPlantImage = true);
+    try {
+      final image = await imagePicker.pickImage(
+        source: source,
+        imageQuality: 85,
+        maxWidth: 1600,
+        maxHeight: 1600,
+      );
+      if (!mounted) return;
+      if (image == null) {
+        setState(() => selectingPlantImage = false);
+        return;
+      }
+      final previousSuggestion = aiSuggestion;
+      setState(() {
+        selectedPlantImage = image;
+        plantImageRevision++;
+        aiSuggestion = null;
+        aiSuggestionAccepted = true;
+        irrigationMode = 'Inteligente';
+        if (popularController.text.trim() == previousSuggestion?.popularName) {
+          popularController.clear();
+        }
+        if (scientificController.text.trim() ==
+            previousSuggestion?.scientificName) {
+          scientificController.clear();
+        }
+        selectingPlantImage = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => selectingPlantImage = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Não foi possível selecionar a foto: $error')),
+      );
+    }
+  }
+
+  void _selectPlantByName() {
+    setState(() {
+      photoMode = false;
+      selectedPlantImage = null;
+      aiSuggestion = null;
+      popularController.clear();
+      scientificController.clear();
+      aiSuggestionAccepted = true;
+      irrigationMode = 'Inteligente';
+      isEditingIntelligent = false;
+    });
+  }
+
+  Future<void> _requestAiSuggestion() async {
+    final popularName = popularController.text.trim();
+    final scientificName = scientificController.text.trim();
+    final imagePath = selectedPlantImage?.path;
+    final hasName = popularName.isNotEmpty || scientificName.isNotEmpty;
+    if (imagePath == null && !hasName) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Informe um nome ou selecione uma foto antes de avançar.',
+          ),
+        ),
+      );
+      return;
+    }
+    final wasReanalysis = aiSuggestion != null;
+    setState(() {
+      aiAnalyzing = true;
+      isEditingIntelligent = false;
+      if (wasReanalysis) step = 0;
+    });
+    try {
+      final suggestion = await aiPlantService.diagnosePlant(
+        imagePath: imagePath,
+        popularName: popularName.isEmpty ? null : popularName,
+        scientificName: scientificName.isEmpty ? null : scientificName,
+      );
+      if (!mounted) return;
+      setState(() {
+        aiSuggestion = suggestion;
+        if (suggestion.popularName.isNotEmpty) {
+          popularController.text = suggestion.popularName;
+        }
+        if (suggestion.scientificName.isNotEmpty) {
+          scientificController.text = suggestion.scientificName;
+        }
+        light = suggestion.lightIdeal;
+        frequencyDays = suggestion.frequencyDays;
+        scheduleTimes
+          ..clear()
+          ..addAll(suggestion.scheduleTimes.map((item) => item.timeOfDay));
+        scheduleDurations
+          ..clear()
+          ..addAll(
+            suggestion.scheduleTimes.map(
+              (item) => (item.durationSeconds ?? 30).toDouble(),
+            ),
+          );
+        scheduleValves
+          ..clear()
+          ..addAll(suggestion.scheduleTimes.map((item) => item.valve));
+        scheduleFinishModes
+          ..clear()
+          ..addAll(suggestion.scheduleTimes.map((item) => item.finishMode));
+        scheduleSoilTriggers
+          ..clear()
+          ..addAll(
+            suggestion.scheduleTimes.map(
+              (item) => item.soilTrigger.clamp(10.0, 80.0).toDouble(),
+            ),
+          );
+        scheduleSoilTargets
+          ..clear()
+          ..addAll(
+            suggestion.scheduleTimes.map(
+              (item) => item.soilHumidityTarget.clamp(20.0, 95.0).toDouble(),
+            ),
+          );
+        wateringFrequency = suggestion.scheduleTimes.length;
+        final firstSchedule = suggestion.scheduleTimes.first;
+        irrigationTarget = firstSchedule.finishMode == 'soil_humidity'
+            ? 'Umidade'
+            : 'Dura\u00e7\u00e3o';
+        soilTrigger = firstSchedule.soilTrigger.clamp(10.0, 80.0).toDouble();
+        targetSoilMoisture = firstSchedule.soilHumidityTarget
+            .clamp(20.0, 95.0)
+            .toDouble();
+        irrigationDuration = (firstSchedule.durationSeconds ?? 30).toDouble();
+        irrigationMode = 'Inteligente';
+        aiSuggestionAccepted = true;
+        aiAnalyzing = false;
+        step = 1;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        aiAnalyzing = false;
+        if (wasReanalysis) step = 1;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Não foi possível analisar a planta: $error')),
+      );
+    }
+  }
 
   Future<void> _connectToEsp32() async {
     setState(() => checkingEsp32 = true);
@@ -1732,7 +2105,21 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
   Future<void> _scanEsp32Networks() async {
     setState(() => scanningWifi = true);
     try {
-      final networks = await esp32Service.scanNetworks(baseUrl: esp32BaseUrl);
+      await esp32Service.bindToWifiNetwork();
+      var networks = <Esp32WifiNetwork>[];
+      Object? lastError;
+      for (var attempt = 0; attempt < 2 && networks.isEmpty; attempt++) {
+        try {
+          networks = await esp32Service.scanNetworks(baseUrl: esp32BaseUrl);
+          lastError = null;
+        } catch (error) {
+          lastError = error;
+          if (attempt == 0) {
+            await Future<void>.delayed(const Duration(milliseconds: 700));
+          }
+        }
+      }
+      if (networks.isEmpty && lastError != null) throw lastError;
       if (!mounted) return;
       setState(() {
         scannedWifiNetworks
@@ -1741,6 +2128,11 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
         if (networks.isNotEmpty) selectedWifi = networks.first.ssid;
         scanningWifi = false;
       });
+      if (networks.isEmpty && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Nenhuma rede Wi-Fi encontrada.')),
+        );
+      }
     } catch (error) {
       if (!mounted) return;
       setState(() => scanningWifi = false);
@@ -1759,6 +2151,16 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
         ssid: selectedWifi,
         password: passwordController.text,
       );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Rede salva. Aguarde 10 segundos para concluir a configuração...',
+            ),
+          ),
+        );
+      }
+      await Future<void>.delayed(const Duration(seconds: 10));
       if (!mounted) return;
       setState(() {
         wifiSaved = true;
@@ -1767,20 +2169,45 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'Rede enviada ao ESP32. Ele irá reiniciar e conectar-se à rede escolhida.',
+            'ESP32 conectado, horário sincronizado e pronto para uso.',
           ),
         ),
       );
     } catch (error) {
       if (!mounted) return;
-      setState(() => scanningWifi = false);
+      setState(() {
+        scanningWifi = false;
+        wifiSaved = false;
+      });
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Não foi possível configurar o ESP32: $error')),
+        const SnackBar(
+          content: Text(
+            'O ESP32 não conseguiu conectar à rede. Verifique a senha e tente novamente.',
+          ),
+        ),
       );
     }
   }
 
-  void nextStep() {
+  Future<void> nextStep() async {
+    if (step == 0) {
+      final hasName =
+          popularController.text.trim().isNotEmpty ||
+          scientificController.text.trim().isNotEmpty;
+      if ((photoMode && selectedPlantImage == null) ||
+          (!photoMode && !hasName)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Informe um nome ou selecione uma foto antes de avançar.',
+            ),
+          ),
+        );
+        return;
+      }
+      unawaited(_requestAiSuggestion());
+      return;
+    }
     if (step == 0 && plantName.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -1790,9 +2217,14 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
       return;
     }
     if (widget.skipEspSetup && step == 1) {
-      widget.onConfigurationSaved(configuration);
-      widget.onFrequencySaved(frequencyDays.toString());
-      widget.onPlantCreated(plantName);
+      setState(() => finishingSetup = true);
+      try {
+        await widget.onConfigurationSaved(configuration);
+        widget.onFrequencySaved(frequencyDays.toString());
+        await widget.onPlantCreated(plantName);
+      } finally {
+        if (mounted) setState(() => finishingSetup = false);
+      }
     } else if (step < 2) {
       setState(() => step++);
     } else {
@@ -1806,9 +2238,14 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
         );
         return;
       }
-      widget.onConfigurationSaved(configuration);
-      widget.onFrequencySaved(frequencyDays.toString());
-      widget.onPlantCreated(plantName);
+      setState(() => finishingSetup = true);
+      try {
+        await widget.onConfigurationSaved(configuration);
+        widget.onFrequencySaved(frequencyDays.toString());
+        await widget.onPlantCreated(plantName);
+      } finally {
+        if (mounted) setState(() => finishingSetup = false);
+      }
     }
   }
 
@@ -1822,7 +2259,7 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
     ];
     final descriptions = [
       'Identifique a planta por foto ou informe seus nomes.',
-      'Aceite a sugestão simulada da IA ou personalize os parâmetros.',
+      'Aceite a sugestão da IA ou personalize os parâmetros.',
       'Configure a rede e pareie o dispositivo antes de continuar.',
     ];
     final stepContent = step == 0
@@ -1841,9 +2278,10 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
               Row(
                 children: [
                   IconButton(
-                    onPressed: (step == 0
-                        ? widget.onCancel
-                        : () => setState(() => step--)),
+                    onPressed: step == 0
+                        ? (widget.onCancel ??
+                              () => Supabase.instance.client.auth.signOut())
+                        : () => setState(() => step--),
                     icon: const Icon(Icons.arrow_back_rounded, color: _green),
                   ),
                   const Spacer(),
@@ -1894,7 +2332,14 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
                 width: double.infinity,
                 height: 54,
                 child: FilledButton.icon(
-                  onPressed: nextStep,
+                  onPressed:
+                      aiAnalyzing ||
+                          finishingSetup ||
+                          (!widget.skipEspSetup &&
+                              step == lastStep &&
+                              !wifiSaved)
+                      ? null
+                      : nextStep,
                   icon: Icon(
                     step == 2
                         ? Icons.check_rounded
@@ -1902,7 +2347,9 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
                   ),
                   label: Text(
                     step == lastStep
-                        ? (widget.skipEspSetup
+                        ? (finishingSetup
+                              ? 'Salvando...'
+                              : widget.skipEspSetup
                               ? 'Salvar alteração'
                               : 'Concluir configuração')
                         : 'Continuar',
@@ -1916,104 +2363,256 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
     );
   }
 
-  /* Widget _buildPlantSelection() => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          Expanded(child: _ChoiceButton(label: 'Enviar foto', icon: Icons.camera_alt_outlined, selected: photoMode, onTap: () => setState(() => photoMode = true))),
-          const SizedBox(width: 12),
-          Expanded(child: _ChoiceButton(label: 'Buscar nome', icon: Icons.search_rounded, selected: !photoMode, onTap: () => setState(() => photoMode = false))),
-        ]),
-        const SizedBox(height: 20),
-         _buildSelectionContent(), if (photoMode)
-          InkWell(onTap: () => ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Foto selecionada para identificação simulada.'))), borderRadius: BorderRadius.circular(24), child: Container(height: 210, width: double.infinity, decoration: BoxDecoration(color: _mint, borderRadius: BorderRadius.circular(24), border: Border.all(color: _green.withValues(alpha: .2))), child: const Column(mainAxisAlignment: MainAxisAlignment.center, children: [Icon(Icons.add_a_photo_outlined, color: _green, size: 50), SizedBox(height: 12), Text('Toque para enviar uma foto', style: TextStyle(color: _green, fontWeight: FontWeight.w700)), SizedBox(height: 6), Text('A identificação será simulada nesta etapa', style: TextStyle(color: Colors.black54))])))
-         else ...[
-          _TextField(label: 'Nome popular', hint: 'Ex.: Manjericão', controller: popularController),
-          const SizedBox(height: 14),
-          _TextField(label: 'Nome científico', hint: 'Ex.: Ocimum basilicum', controller: scientificController),
-        ],
-      ]);
-
-  */
-  Widget _buildSelectionContent() => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Row(
-        children: [
-          Expanded(
-            child: _ChoiceButton(
-              label: 'Enviar foto',
-              icon: Icons.camera_alt_outlined,
-              selected: photoMode,
-              onTap: () => setState(() => photoMode = true),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: _ChoiceButton(
-              label: 'Buscar nome',
-              icon: Icons.search_rounded,
-              selected: !photoMode,
-              onTap: () => setState(() => photoMode = false),
-            ),
-          ),
-        ],
-      ),
-      const SizedBox(height: 20),
-      if (photoMode)
-        InkWell(
-          onTap: () => ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Foto selecionada para identificação simulada.'),
-            ),
-          ),
-          borderRadius: BorderRadius.circular(24),
-          child: Container(
-            height: 210,
-            width: double.infinity,
-            decoration: BoxDecoration(
-              color: _mint,
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(color: _green.withValues(alpha: .2)),
-            ),
-            child: const Column(
-              mainAxisAlignment: MainAxisAlignment.center,
+  Widget _buildSelectionContent() => aiAnalyzing
+      ? const Center(
+          child: Padding(
+            padding: EdgeInsets.symmetric(vertical: 80),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Icon(Icons.add_a_photo_outlined, color: _green, size: 50),
-                SizedBox(height: 12),
+                CircularProgressIndicator(color: _green),
+                SizedBox(height: 20),
                 Text(
-                  'Toque para enviar uma foto',
-                  style: TextStyle(color: _green, fontWeight: FontWeight.w700),
+                  'A IA está analisando sua planta...',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontWeight: FontWeight.w700),
                 ),
-                SizedBox(height: 6),
+                SizedBox(height: 8),
                 Text(
-                  'A identificação será simulada nesta etapa',
+                  'Isso pode levar alguns segundos.',
+                  textAlign: TextAlign.center,
                   style: TextStyle(color: Colors.black54),
                 ),
               ],
             ),
           ),
+        )
+      : Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: _ChoiceButton(
+                    label: 'Enviar foto',
+                    icon: Icons.camera_alt_outlined,
+                    selected: photoMode,
+                    onTap: () => setState(() => photoMode = true),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _ChoiceButton(
+                    label: 'Buscar nome',
+                    icon: Icons.search_rounded,
+                    selected: !photoMode,
+                    onTap: _selectPlantByName,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 20),
+            if (photoMode)
+              InkWell(
+                onTap: selectingPlantImage ? null : _pickPlantImage,
+                borderRadius: BorderRadius.circular(24),
+                child: Container(
+                  height: 210,
+                  width: double.infinity,
+                  decoration: BoxDecoration(
+                    color: _mint,
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(color: _green.withValues(alpha: .2)),
+                  ),
+                  child: selectingPlantImage
+                      ? const Center(
+                          child: CircularProgressIndicator(color: _green),
+                        )
+                      : selectedPlantImage == null
+                      ? const Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.add_a_photo_outlined,
+                              color: _green,
+                              size: 50,
+                            ),
+                            SizedBox(height: 12),
+                            Text(
+                              'Toque para tirar ou escolher uma foto',
+                              style: TextStyle(
+                                color: _green,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        )
+                      : ClipRRect(
+                          borderRadius: BorderRadius.circular(24),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              Image.file(
+                                key: ValueKey(
+                                  'plant-image-$plantImageRevision-${selectedPlantImage!.path}',
+                                ),
+                                File(selectedPlantImage!.path),
+                                fit: BoxFit.cover,
+                              ),
+                              Align(
+                                alignment: Alignment.bottomCenter,
+                                child: Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 10,
+                                  ),
+                                  color: Colors.black54,
+                                  child: const Text(
+                                    'Foto pronta para identificação',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(color: Colors.white),
+                                  ),
+                                ),
+                              ),
+                              Positioned(
+                                top: 4,
+                                right: 4,
+                                child: IconButton(
+                                  onPressed: () => setState(() {
+                                    selectedPlantImage = null;
+                                  }),
+                                  tooltip: 'Excluir foto',
+                                  style: IconButton.styleFrom(
+                                    backgroundColor: Colors.transparent,
+                                    foregroundColor: Colors.white,
+                                  ),
+                                  icon: const Icon(Icons.delete_outline),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                ),
+              ),
+            if (!photoMode) ...[
+              _TextField(
+                label: 'Nome popular',
+                hint: 'Ex.: Manjericão',
+                controller: popularController,
+              ),
+              const SizedBox(height: 14),
+              _TextField(
+                label: 'Nome científico',
+                hint: 'Ex.: Ocimum basilicum',
+                controller: scientificController,
+              ),
+            ],
+          ],
+        );
+
+  Widget _buildAiSuggestionCard() {
+    final suggestion = aiSuggestion!;
+    final scheduleSummary = suggestion.scheduleTimes
+        .map(
+          (item) =>
+              '${item.timeOfDay} - ${item.durationSeconds ?? 30}s - ${item.valve == 'valve_1' ? 'Nebulização' : 'Inundação'}',
+        )
+        .join('\n');
+    return _WizardCard(
+      icon: Icons.auto_awesome,
+      headerAction: IconButton(
+        tooltip: isEditingIntelligent
+            ? 'Concluir edição da sugestão'
+            : 'Editar sugestão da IA',
+        onPressed: () =>
+            setState(() => isEditingIntelligent = !isEditingIntelligent),
+        icon: Icon(
+          isEditingIntelligent ? Icons.check_rounded : Icons.edit_outlined,
+          color: _green,
         ),
-      if (!photoMode) ...[
-        _TextField(
-          label: 'Nome popular',
-          hint: 'Ex.: Manjericão',
-          controller: popularController,
-        ),
-        const SizedBox(height: 14),
-        _TextField(
-          label: 'Nome científico',
-          hint: 'Ex.: Ocimum basilicum',
-          controller: scientificController,
-        ),
-      ],
-    ],
-  );
+      ),
+      title: 'Sugestão da IA',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (selectedPlantImage != null) ...[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: Image.file(
+                File(selectedPlantImage!.path),
+                height: 150,
+                width: double.infinity,
+                fit: BoxFit.cover,
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+          Text(
+            suggestion.popularName,
+            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
+          ),
+          if (suggestion.scientificName.isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text(
+              suggestion.scientificName,
+              style: const TextStyle(fontStyle: FontStyle.italic),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Text(
+            suggestion.explanation,
+            style: const TextStyle(color: Colors.black54),
+          ),
+          const SizedBox(height: 10),
+          Text('Luminosidade ideal: ${suggestion.lightIdeal.round()}%'),
+          Text('Intervalo: a cada ${suggestion.frequencyDays} dia(s)'),
+          Text('Horários:\n$scheduleSummary'),
+          const SizedBox(height: 8),
+          Text(
+            'Confiança da identificação: ${(suggestion.confidence * 100).round()}%',
+            style: const TextStyle(color: Colors.black54, fontSize: 12),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Aceitar recomendação da IA'),
+            subtitle: const Text(
+              'Desative para editar os valores ou escolher Manual/Programado.',
+            ),
+            value: aiSuggestionAccepted,
+            onChanged: (value) => setState(() {
+              aiSuggestionAccepted = value;
+              if (value) irrigationMode = 'Inteligente';
+              if (!value && irrigationMode == 'Inteligente') {
+                irrigationMode = 'Programado';
+              }
+            }),
+          ),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: aiAnalyzing ? null : _requestAiSuggestion,
+              icon: const Icon(Icons.refresh_rounded),
+              label: const Text('Analisar novamente'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _buildPlantParameters() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      if (!aiSuggestionAccepted) ...[
+      if (aiSuggestion != null) _buildAiSuggestionCard(),
+      if (aiSuggestion != null &&
+          (!aiSuggestionAccepted || isEditingIntelligent)) ...[
+        const SizedBox(height: 14),
         _buildManualParametersV2(),
-      ] else ...[
+      ],
+      if (aiSuggestion == null && !aiSuggestionAccepted) ...[
+        _buildManualParametersV2(),
+      ] else if (aiSuggestion == null) ...[
         _WizardCard(
           icon: Icons.auto_awesome,
           title: 'Sugestão da IA',
@@ -2026,7 +2625,7 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
               ),
               const SizedBox(height: 6),
               const Text(
-                'Gotejamento por 30 segundos quando o solo estiver abaixo de 35%.',
+                'Inundação por 30 segundos quando o solo estiver abaixo de 35%.',
                 style: TextStyle(color: Colors.black54),
               ),
               const SizedBox(height: 6),
@@ -2106,7 +2705,7 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
     ],
   );
 
-  // Kept as a reference for the first mock iteration.
+  // Mantido como uma alternativa interna para edição manual dos cuidados.
   // ignore: unused_element
   Widget _buildManualParameters() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
@@ -2288,61 +2887,55 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
   );
 
   Widget _buildManualParametersV2() {
+    final editingAiSuggestion = aiSuggestion != null && isEditingIntelligent;
     final details = switch (irrigationMode) {
       'Manual' => _buildManualSafetySetup(),
-      'Programado' => _buildProgrammedEditorContent(),
-      _ => _buildIntelligentEditorContent(),
+      _ => _buildProgrammedEditorContent(),
     };
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _WizardCard(
-          icon: Icons.auto_awesome,
-          title: 'Ativar novamente',
-          child: SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Utilizar sugestão da IA'),
-            subtitle: const Text(
-              'Ative para voltar às configurações sugeridas.',
-            ),
-            value: aiSuggestionAccepted,
-            onChanged: (value) => setState(() {
-              aiSuggestionAccepted = value;
-              if (!value && irrigationMode == 'Inteligente') {
-                irrigationMode = 'Programado';
-              }
-            }),
-          ),
-        ),
-        const SizedBox(height: 14),
-        _WizardCard(
           icon: Icons.water_drop_outlined,
           title: 'Modelo de irrigação',
           child: Column(
             children: [
-              DropdownButtonFormField<String>(
-                initialValue: irrigationMode,
-                decoration: const InputDecoration(
-                  labelText: 'Modo de irrigação',
-                  border: OutlineInputBorder(),
-                ),
-                items: const [
-                  DropdownMenuItem(value: 'Manual', child: Text('Manual')),
-                  DropdownMenuItem(
-                    value: 'Programado',
-                    child: Text('Programado'),
+              if (!editingAiSuggestion)
+                DropdownButtonFormField<String>(
+                  initialValue: irrigationMode,
+                  decoration: const InputDecoration(
+                    labelText: 'Modo de irrigação',
+                    border: OutlineInputBorder(),
                   ),
-                ],
-                onChanged: (value) =>
-                    setState(() => irrigationMode = value ?? irrigationMode),
-              ),
+                  items: const [
+                    DropdownMenuItem(value: 'Manual', child: Text('Manual')),
+                    DropdownMenuItem(
+                      value: 'Programado',
+                      child: Text('Programado'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'Inteligente',
+                      child: Text('Inteligente'),
+                    ),
+                  ],
+                  onChanged: (value) {
+                    if (value == null) return;
+                    setState(() {
+                      irrigationMode = value;
+                      aiSuggestionAccepted = value == 'Inteligente';
+                      final configuration = value == 'Inteligente'
+                          ? widget.initialIntelligentConfiguration
+                          : widget.initialProgrammedConfiguration;
+                      if (configuration != null) {
+                        _applyModeConfiguration(configuration);
+                      }
+                    });
+                  },
+                ),
               if (irrigationMode != 'Manual') ...[
                 const SizedBox(height: 14),
-                _ValveVerticalSummary(
-                  valve2Mode: valve2Mode,
-                  onEdit: _editSetupValve2,
-                ),
+                _ValveVerticalSummary(valve2Mode: valve2Mode),
                 const SizedBox(height: 14),
                 details,
               ],
@@ -2430,26 +3023,6 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
     ],
   );
 
-  Future<void> _editSetupValve2() async {
-    final selected = await showDialog<String>(
-      context: context,
-      builder: (context) => SimpleDialog(
-        title: const Text('Escolha a Válvula 2'),
-        children: [
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 'Gotejamento'),
-            child: const Text('Gotejamento'),
-          ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 'Microaspersão'),
-            child: const Text('Microaspersão'),
-          ),
-        ],
-      ),
-    );
-    if (selected != null) setState(() => valve2Mode = selected);
-  }
-
   Widget _buildProgrammedEditorContent() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
@@ -2467,43 +3040,48 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
       if (scheduleTimes.length < 6)
         TextButton.icon(
           onPressed: () => setState(() {
-            scheduleTimes.add('12:00');
+            scheduleTimes.add(_nextSetupTime());
             scheduleDurations.add(30);
             scheduleValves.add('valve_2');
+            scheduleFinishModes.add('duration');
+            scheduleSoilTriggers.add(35);
+            scheduleSoilTargets.add(50);
           }),
           icon: const Icon(Icons.add),
           label: const Text('Adicionar horário'),
         ),
       const Divider(height: 24),
-      DropdownButtonFormField<String>(
-        initialValue: _validFinishMode(irrigationTarget),
-        isExpanded: true,
-        decoration: const InputDecoration(
-          labelText: 'A irrigação termina por',
-          border: OutlineInputBorder(),
+      if (!(aiSuggestion != null && isEditingIntelligent))
+        DropdownButtonFormField<String>(
+          initialValue: _validFinishMode(irrigationTarget),
+          isExpanded: true,
+          decoration: const InputDecoration(
+            labelText: 'A irrigação termina por',
+            border: OutlineInputBorder(),
+          ),
+          items: const [
+            DropdownMenuItem(
+              value: 'Duração',
+              child: Text(
+                'Duração individual por horário',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            DropdownMenuItem(
+              value: 'Umidade',
+              child: Text(
+                'Até atingir a umidade do solo',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+          onChanged: (value) =>
+              setState(() => irrigationTarget = value ?? irrigationTarget),
         ),
-        items: const [
-          DropdownMenuItem(
-            value: 'Duração',
-            child: Text(
-              'Duração individual por horário',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          DropdownMenuItem(
-            value: 'Umidade',
-            child: Text(
-              'Até atingir a umidade do solo',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-        ],
-        onChanged: (value) =>
-            setState(() => irrigationTarget = value ?? irrigationTarget),
-      ),
-      if (irrigationTarget == 'Umidade') ...[
+      if (!(aiSuggestion != null && isEditingIntelligent) &&
+          irrigationTarget == 'Umidade') ...[
         const SizedBox(height: 14),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -2575,12 +3153,15 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
                   scheduleTimes.removeAt(index);
                   scheduleDurations.removeAt(index);
                   scheduleValves.removeAt(index);
+                  scheduleFinishModes.removeAt(index);
+                  scheduleSoilTriggers.removeAt(index);
+                  scheduleSoilTargets.removeAt(index);
                 }),
                 icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
               ),
           ],
         ),
-        if (irrigationTarget == 'Duração')
+        if (scheduleFinishModes[index] == 'duration')
           _NumericDurationField(
             value: scheduleDurations[index],
             onChanged: (value) =>
@@ -2617,6 +3198,56 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
             setState(() => scheduleValves[index] = value);
           },
         ),
+        const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          initialValue: scheduleFinishModes[index],
+          isExpanded: true,
+          decoration: const InputDecoration(
+            labelText: 'Finalizar este horário por',
+            border: OutlineInputBorder(),
+          ),
+          items: const [
+            DropdownMenuItem(value: 'duration', child: Text('Duração')),
+            DropdownMenuItem(
+              value: 'soil_humidity',
+              child: Text('Umidade do solo'),
+            ),
+          ],
+          onChanged: (value) {
+            if (value == null) return;
+            setState(() => scheduleFinishModes[index] = value);
+          },
+        ),
+        if (scheduleFinishModes[index] == 'soil_humidity') ...[
+          const SizedBox(height: 8),
+          _NumericDurationField(
+            value: scheduleDurations[index],
+            labelText: 'Tempo máximo de segurança (segundos)',
+            onChanged: (value) =>
+                setState(() => scheduleDurations[index] = value),
+          ),
+          const SizedBox(height: 8),
+          Text('Iniciar abaixo de ${scheduleSoilTriggers[index].round()}%'),
+          Slider(
+            value: scheduleSoilTriggers[index],
+            min: 10,
+            max: 80,
+            divisions: 70,
+            activeColor: _green,
+            onChanged: (value) =>
+                setState(() => scheduleSoilTriggers[index] = value),
+          ),
+          Text('Finalizar ao atingir ${scheduleSoilTargets[index].round()}%'),
+          Slider(
+            value: scheduleSoilTargets[index],
+            min: 20,
+            max: 95,
+            divisions: 75,
+            activeColor: _green,
+            onChanged: (value) =>
+                setState(() => scheduleSoilTargets[index] = value),
+          ),
+        ],
       ],
     ),
   );
@@ -2640,6 +3271,7 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
     );
   }
 
+  // ignore: unused_element
   Widget _buildIntelligentEditorContent() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
@@ -2793,16 +3425,27 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
     setState(() {
       wateringFrequency = count.clamp(1, 6);
       while (scheduleTimes.length < wateringFrequency) {
-        scheduleTimes.add('12:00');
+        scheduleTimes.add(_nextSetupTime());
         scheduleDurations.add(30);
         scheduleValves.add('valve_2');
+        scheduleFinishModes.add('duration');
+        scheduleSoilTriggers.add(35);
+        scheduleSoilTargets.add(50);
       }
       while (scheduleTimes.length > wateringFrequency) {
         scheduleTimes.removeLast();
         scheduleDurations.removeLast();
         scheduleValves.removeLast();
+        scheduleFinishModes.removeLast();
+        scheduleSoilTriggers.removeLast();
+        scheduleSoilTargets.removeLast();
       }
     });
+  }
+
+  String _nextSetupTime() {
+    final hour = (12 + scheduleTimes.length) % 24;
+    return '${hour.toString().padLeft(2, '0')}:00';
   }
 
   Widget _buildEspSetupV2() => Column(
@@ -2928,10 +3571,26 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
                 ),
               ),
               const SizedBox(height: 14),
-              _TextField(
-                label: 'Senha da rede',
-                hint: 'Digite a senha do Wi-Fi',
+              TextField(
                 controller: passwordController,
+                obscureText: !showWifiPassword,
+                decoration: InputDecoration(
+                  labelText: 'Senha da rede',
+                  hintText: 'Digite a senha do Wi-Fi',
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    tooltip: showWifiPassword
+                        ? 'Ocultar senha'
+                        : 'Mostrar senha',
+                    onPressed: () =>
+                        setState(() => showWifiPassword = !showWifiPassword),
+                    icon: Icon(
+                      showWifiPassword
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
+                    ),
+                  ),
+                ),
               ),
               const SizedBox(height: 12),
               Align(
@@ -3333,180 +3992,6 @@ class _NumericDurationField extends StatelessWidget {
   );
 }
 
-class HomeMockScreen extends StatelessWidget {
-  const HomeMockScreen({super.key});
-
-  @override
-  Widget build(BuildContext context) => SingleChildScrollView(
-    child: Column(
-      children: [
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.fromLTRB(24, 22, 24, 24),
-          decoration: const BoxDecoration(
-            color: _greenDark,
-            borderRadius: BorderRadius.vertical(bottom: Radius.circular(28)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'Dashboard –\nHorta Varanda',
-                    style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  IconButton(
-                    onPressed: () => showNotificationDrawer(context),
-                    icon: const Icon(
-                      Icons.notifications_none_rounded,
-                      color: Colors.white,
-                      size: 30,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 18),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 13,
-                ),
-                decoration: BoxDecoration(
-                  border: Border.all(color: Colors.white24),
-                  borderRadius: BorderRadius.circular(28),
-                ),
-                child: const Row(
-                  children: [
-                    Icon(Icons.spa_outlined, color: Colors.white, size: 25),
-                    SizedBox(width: 12),
-                    Text(
-                      'Horta Varanda',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    Spacer(),
-                    Icon(Icons.circle, color: Color(0xFF2DDB96), size: 11),
-                    SizedBox(width: 6),
-                    Text(
-                      'Online',
-                      style: TextStyle(
-                        color: Color(0xFF2DDB96),
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 18),
-              Row(
-                children: [
-                  Icon(Icons.wifi_tethering, color: Colors.white, size: 19),
-                  SizedBox(width: 8),
-                  Text(
-                    'Monitoramento em tempo real',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 18),
-              Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFFFC247),
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: const Row(
-                  children: [
-                    Icon(
-                      Icons.warning_amber_rounded,
-                      color: Colors.black,
-                      size: 34,
-                    ),
-                    SizedBox(width: 14),
-                    Expanded(
-                      child: Text(
-                        'Nível de água baixo no reservatório.\nReabasteça para não interromper as irrigações.',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          height: 1.35,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 18, 16, 24),
-          child: Column(
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: _MetricCard(
-                      icon: Icons.water_drop_outlined,
-                      title: 'Umidade do solo',
-                      value: '62%',
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _MetricCard(
-                      icon: Icons.thermostat_outlined,
-                      title: 'Temperatura',
-                      value: '24°C',
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: _MetricCard(
-                      icon: Icons.cloud_outlined,
-                      title: 'Umidade do ar',
-                      value: '68%',
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _MetricCard(
-                      icon: Icons.wb_sunny_outlined,
-                      title: 'Luz',
-                      value: '8.420',
-                      suffix: ' lux',
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              const _MetricCard(
-                icon: Icons.calendar_month_outlined,
-                title: 'Próxima rega',
-                value: 'hoje às 18:00',
-                wide: true,
-              ),
-            ],
-          ),
-        ),
-      ],
-    ),
-  );
-}
-
 class _MetricCard extends StatelessWidget {
   const _MetricCard({
     required this.icon,
@@ -3628,6 +4113,50 @@ class _SystemWarningCard extends StatelessWidget {
       ],
     ),
   );
+}
+
+class _SensorWarningCard extends StatelessWidget {
+  const _SensorWarningCard({
+    required this.bmeSensorOk,
+    required this.vemlSensorOk,
+  });
+
+  final bool bmeSensorOk;
+  final bool vemlSensorOk;
+
+  @override
+  Widget build(BuildContext context) {
+    final sensors = <String>[
+      if (!bmeSensorOk) 'BME280 (temperatura e umidade do ar)',
+      if (!vemlSensorOk) 'VEML7700 (luminosidade)',
+    ];
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF4CC),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE2B93B)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.sensors_off_outlined, color: Color(0xFF8A6800)),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Atenção: ${sensors.join(' e ')} não está respondendo. '
+              'Os campos afetados serão exibidos como --.',
+              style: const TextStyle(
+                color: Color(0xFF6F5600),
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class MockBottomNavigation extends StatelessWidget {
@@ -3917,7 +4446,12 @@ class HomeDashboardScreenV2 extends StatelessWidget {
     required this.irrigationMode,
     required this.valve2Mode,
     required this.latestReading,
+    required this.bmeSensorOk,
+    required this.vemlSensorOk,
+    required this.nextIrrigation,
     required this.esp32Online,
+    required this.esp32ConsecutiveFailures,
+    required this.lastEsp32TelemetryAt,
     required this.waterAvailable,
     required this.activeValve,
     required this.onManualCommand,
@@ -3932,7 +4466,12 @@ class HomeDashboardScreenV2 extends StatelessWidget {
   final String irrigationMode;
   final String valve2Mode;
   final SensorReading? latestReading;
+  final bool bmeSensorOk;
+  final bool vemlSensorOk;
+  final String? nextIrrigation;
   final bool esp32Online;
+  final int esp32ConsecutiveFailures;
+  final DateTime? lastEsp32TelemetryAt;
   final bool waterAvailable;
   final int? activeValve;
   final ValueChanged<int> onManualCommand;
@@ -4119,6 +4658,13 @@ class HomeDashboardScreenV2 extends StatelessWidget {
                   message: 'Os comandos estão bloqueados até o dispositivo se conectar novamente.',
                 ),
               ],
+              if (esp32Online && esp32ConsecutiveFailures > 0) ...[
+                const SizedBox(height: 14),
+                const _SystemWarningCard(
+                  title: 'Conexão instável',
+                  message: 'Os comandos estão bloqueados até a conexão ser confirmada novamente.',
+                ),
+              ],
               if (esp32Online && !waterAvailable) ...[
                 const SizedBox(height: 14),
                 const _SystemWarningCard(
@@ -4126,11 +4672,21 @@ class HomeDashboardScreenV2 extends StatelessWidget {
                   message: 'Os comandos estão bloqueados até o reservatório ser reabastecido.',
                 ),
               ],
+              if (esp32Online && (!bmeSensorOk || !vemlSensorOk)) ...[
+                const SizedBox(height: 14),
+                _SensorWarningCard(
+                  bmeSensorOk: bmeSensorOk,
+                  vemlSensorOk: vemlSensorOk,
+                ),
+              ],
               if (irrigationMode == 'Manual') ...[
                 const SizedBox(height: 14),
                 _ManualHomeControls(
                   valve2Mode: valve2Mode,
-                  enabled: esp32Online && waterAvailable,
+                  enabled:
+                      esp32Online &&
+                      esp32ConsecutiveFailures == 0 &&
+                      waterAvailable,
                   activeValve: activeValve,
                   onManualCommand: onManualCommand,
                   onValve2Changed: onValve2Changed,
@@ -4156,37 +4712,43 @@ class HomeDashboardScreenV2 extends StatelessWidget {
               _MetricCard(
                 icon: Icons.thermostat_outlined,
                 title: 'Temperatura',
-                value: latestReading == null
+                value: !bmeSensorOk
+                    ? '--'
+                    : latestReading == null
                     ? '—'
                     : latestReading!.temperature.toStringAsFixed(1),
-                suffix: latestReading == null ? '' : '°C',
+                suffix: !bmeSensorOk || latestReading == null ? '' : '°C',
                 wide: true,
               ),
               const SizedBox(height: 10),
               _MetricCard(
                 icon: Icons.cloud_outlined,
                 title: 'Umidade do ar',
-                value: latestReading == null
+                value: !bmeSensorOk
+                    ? '--'
+                    : latestReading == null
                     ? '—'
                     : latestReading!.airHumidity.toStringAsFixed(0),
-                suffix: latestReading == null ? '' : '%',
+                suffix: !bmeSensorOk || latestReading == null ? '' : '%',
                 wide: true,
               ),
               const SizedBox(height: 10),
               _MetricCard(
                 icon: Icons.wb_sunny_outlined,
                 title: 'Luz',
-                value: latestReading == null
+                value: !vemlSensorOk
+                    ? '--'
+                    : latestReading == null
                     ? '—'
                     : latestReading!.illuminance.toStringAsFixed(0),
-                suffix: latestReading == null ? '' : ' lux',
+                suffix: !vemlSensorOk || latestReading == null ? '' : ' lux',
                 wide: true,
               ),
               const SizedBox(height: 10),
-              const _MetricCard(
+              _MetricCard(
                 icon: Icons.calendar_month_outlined,
                 title: 'Próxima rega',
-                value: 'hoje às 18:00',
+                value: nextIrrigation ?? '—',
                 wide: true,
               ),
             ],
@@ -4308,11 +4870,14 @@ class IrrigationControlMockScreen extends StatefulWidget {
     required this.initialValve2Mode,
     required this.initialFrequency,
     required this.initialScheduleTimes,
+    required this.programmedConfiguration,
+    required this.intelligentConfiguration,
     this.initialLightIdeal = 60,
     this.initialManualAutomaticStop = true,
     this.initialManualDuration = 30,
     this.initialManualSafetyTime = 120,
     required this.esp32Online,
+    required this.esp32ConsecutiveFailures,
     required this.waterAvailable,
     required this.activeValve,
     required this.onManualCommand,
@@ -4331,11 +4896,14 @@ class IrrigationControlMockScreen extends StatefulWidget {
   final String initialValve2Mode;
   final String initialFrequency;
   final List<ScheduleTimeInput> initialScheduleTimes;
+  final PlantModeConfiguration programmedConfiguration;
+  final PlantModeConfiguration intelligentConfiguration;
   final double initialLightIdeal;
   final bool initialManualAutomaticStop;
   final double initialManualDuration;
   final double initialManualSafetyTime;
   final bool esp32Online;
+  final int esp32ConsecutiveFailures;
   final bool waterAvailable;
   final int? activeValve;
   final ValueChanged<int> onManualCommand;
@@ -4422,12 +4990,8 @@ class _ManualHomeControls extends StatelessWidget {
 }
 
 class _ManualValve2ControlCard extends StatelessWidget {
-  const _ManualValve2ControlCard({
-    required this.valve2Mode,
-    required this.onValve2Changed,
-  });
+  const _ManualValve2ControlCard({required this.valve2Mode});
   final String valve2Mode;
-  final ValueChanged<String> onValve2Changed;
 
   @override
   Widget build(BuildContext context) => _WizardCard(
@@ -4436,56 +5000,22 @@ class _ManualValve2ControlCard extends StatelessWidget {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
-          'Escolha o modo que está utilizando atualmente na válvula 2',
-          style: TextStyle(color: Colors.black54, fontSize: 12),
-        ),
-        const SizedBox(height: 10),
-        DropdownButtonFormField<String>(
-          initialValue: valve2Mode,
-          decoration: const InputDecoration(
-            labelText: 'Válvula 2',
-            border: OutlineInputBorder(),
-          ),
-          items: const [
-            DropdownMenuItem(value: 'Gotejamento', child: Text('Gotejamento')),
-            DropdownMenuItem(
-              value: 'Microaspersão',
-              child: Text('Microaspersão'),
-            ),
-          ],
-          onChanged: (value) {
-            if (value != null) onValve2Changed(value);
-          },
-        ),
+        _ValveDescription(label: 'Válvula 2', value: _valve2DisplayName),
       ],
     ),
   );
 }
 
 class _ValveVerticalSummary extends StatelessWidget {
-  const _ValveVerticalSummary({required this.valve2Mode, required this.onEdit});
+  const _ValveVerticalSummary({required this.valve2Mode});
   final String valve2Mode;
-  final VoidCallback onEdit;
 
   @override
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       const _ValveDescription(label: 'Válvula 1', value: 'Nebulização'),
-      Row(
-        children: [
-          Expanded(
-            child: _ValveDescription(label: 'Válvula 2', value: valve2Mode),
-          ),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            onPressed: onEdit,
-            tooltip: 'Editar Válvula 2',
-            icon: const Icon(Icons.edit_outlined, color: _green, size: 20),
-          ),
-        ],
-      ),
+      _ValveDescription(label: 'Válvula 2', value: _valve2DisplayName),
     ],
   );
 }
@@ -4493,12 +5023,8 @@ class _ValveVerticalSummary extends StatelessWidget {
 // Mantido como referência para uma futura tela dedicada de válvulas.
 // ignore: unused_element
 class _ValveControlCard extends StatelessWidget {
-  const _ValveControlCard({
-    required this.valve2Mode,
-    required this.onValve2Changed,
-  });
+  const _ValveControlCard({required this.valve2Mode});
   final String valve2Mode;
-  final ValueChanged<String> onValve2Changed;
 
   @override
   Widget build(BuildContext context) => _WizardCard(
@@ -4509,23 +5035,7 @@ class _ValveControlCard extends StatelessWidget {
       children: [
         const _ValveDescription(label: 'Válvula 1', value: 'Nebulização'),
         const SizedBox(height: 12),
-        DropdownButtonFormField<String>(
-          initialValue: valve2Mode,
-          decoration: const InputDecoration(
-            labelText: 'Válvula 2',
-            border: OutlineInputBorder(),
-          ),
-          items: const [
-            DropdownMenuItem(value: 'Gotejamento', child: Text('Gotejamento')),
-            DropdownMenuItem(
-              value: 'Microaspersão',
-              child: Text('Microaspersão'),
-            ),
-          ],
-          onChanged: (value) {
-            if (value != null) onValve2Changed(value);
-          },
-        ),
+        _ValveDescription(label: 'Válvula 2', value: _valve2DisplayName),
       ],
     ),
   );
@@ -4544,13 +5054,13 @@ class _IrrigationControlMockScreenState
   double manualDuration = 30;
   double manualSafetyTime = 120;
   bool hasInvalidConfigurationField = false;
-  String valve2Mode = 'Gotejamento';
-  final times = <String>['08:00', '18:00'];
-  final timeDurations = <double>[30, 30];
-  final timeValves = <String>['valve_2', 'valve_2'];
-  final timeFinishModes = <String>['duration', 'duration'];
-  final timeSoilTriggers = <double>[35, 35];
-  final timeSoilTargets = <double>[50, 50];
+  String valve2Mode = _valve2DisplayName;
+  final times = <String>[];
+  final timeDurations = <double>[];
+  final timeValves = <String>[];
+  final timeFinishModes = <String>[];
+  final timeSoilTriggers = <double>[];
+  final timeSoilTargets = <double>[];
   bool isEditingIntelligent = false;
   bool hasUnsavedChanges = false;
   late final AnimationController savePulseController;
@@ -4566,15 +5076,40 @@ class _IrrigationControlMockScreenState
       duration: const Duration(seconds: 1),
     );
     mode = widget.initialMode;
-    valve2Mode = widget.initialValve2Mode;
+    valve2Mode = _valve2DisplayName;
     frequencyDays = int.tryParse(widget.initialFrequency) ?? 1;
     manualAutomaticStop = widget.initialManualAutomaticStop;
     manualDuration = widget.initialManualDuration;
     manualSafetyTime = widget.initialManualSafetyTime;
-    _loadScheduleTimes(widget.initialScheduleTimes);
+    _loadModeConfiguration(mode);
+  }
+
+  PlantModeConfiguration _configurationForCurrentMode(String selectedMode) =>
+      selectedMode == 'Inteligente'
+      ? widget.intelligentConfiguration
+      : widget.programmedConfiguration;
+
+  void _loadModeConfiguration(String selectedMode) {
+    final configuration = _configurationForCurrentMode(selectedMode);
+    frequencyDays = configuration.frequencyDays;
+    duration = configuration.durationSeconds.toDouble();
+    moisture = configuration.soilTrigger.clamp(10.0, 80.0).toDouble();
+    targetMoisture = configuration.soilHumidityTarget
+        .clamp(20.0, 95.0)
+        .toDouble();
+    target = configuration.finishMode == 'soil_humidity'
+        ? 'Umidade'
+        : 'Duração';
+    _loadScheduleTimes(configuration.scheduleTimes);
   }
 
   void _loadScheduleTimes(List<ScheduleTimeInput> configured) {
+    times.clear();
+    timeDurations.clear();
+    timeValves.clear();
+    timeFinishModes.clear();
+    timeSoilTriggers.clear();
+    timeSoilTargets.clear();
     if (configured.isEmpty) return;
     if (configured.every((item) => item.finishMode == 'soil_humidity')) {
       target = 'Umidade';
@@ -4595,17 +5130,27 @@ class _IrrigationControlMockScreenState
       ..addAll(configured.map((item) => _validFinishMode(item.finishMode)));
     timeSoilTriggers
       ..clear()
-      ..addAll(configured.map((item) => item.soilTrigger));
+      ..addAll(
+        configured.map((item) => item.soilTrigger.clamp(10.0, 80.0).toDouble()),
+      );
     timeSoilTargets
       ..clear()
-      ..addAll(configured.map((item) => item.soilHumidityTarget));
+      ..addAll(
+        configured.map(
+          (item) => item.soilHumidityTarget.clamp(20.0, 95.0).toDouble(),
+        ),
+      );
   }
 
   String _validFinishMode(String value) =>
       value == 'duration' || value == 'soil_humidity' ? value : 'duration';
 
   void changeMode(String value) {
-    setState(() => mode = value);
+    setState(() {
+      mode = value;
+      isEditingIntelligent = false;
+      _loadModeConfiguration(value);
+    });
     markChanged();
   }
 
@@ -4622,38 +5167,37 @@ class _IrrigationControlMockScreenState
   }
 
   void saveChanges() {
-    widget.onModeChanged(mode);
-    widget.onValve2Changed(valve2Mode);
-    widget.onFrequencyChanged(frequencyDays.toString());
+    final configuration = IrrigationControlConfiguration(
+      mode: mode,
+      valve2Mode: valve2Mode,
+      frequencyDays: frequencyDays,
+      finishMode: target,
+      durationSeconds: duration.round(),
+      soilTrigger: moisture,
+      soilHumidityTarget: targetMoisture,
+      lightIdeal: widget.initialLightIdeal,
+      scheduleTimes: [
+        for (var index = 0; index < times.length; index++)
+          ScheduleTimeInput(
+            timeOfDay: times[index],
+            durationSeconds: timeDurations[index].round(),
+            valve: timeValves[index],
+            finishMode: timeFinishModes[index],
+            soilTrigger: timeSoilTriggers[index],
+            soilHumidityTarget: timeSoilTargets[index],
+          ),
+      ],
+      manualAutomaticStop: manualAutomaticStop,
+      manualDuration: manualDuration,
+      manualSafetyTime: manualSafetyTime,
+    );
     setState(() => hasUnsavedChanges = false);
     savePulseController.stop();
     savePulseController.reset();
-    widget.onSave(
-      IrrigationControlConfiguration(
-        mode: mode,
-        valve2Mode: valve2Mode,
-        frequencyDays: frequencyDays,
-        finishMode: target,
-        durationSeconds: duration.round(),
-        soilTrigger: moisture,
-        soilHumidityTarget: targetMoisture,
-        lightIdeal: widget.initialLightIdeal,
-        scheduleTimes: [
-          for (var index = 0; index < times.length; index++)
-            ScheduleTimeInput(
-              timeOfDay: times[index],
-              durationSeconds: timeDurations[index].round(),
-              valve: timeValves[index],
-              finishMode: timeFinishModes[index],
-              soilTrigger: timeSoilTriggers[index],
-              soilHumidityTarget: timeSoilTargets[index],
-            ),
-        ],
-        manualAutomaticStop: manualAutomaticStop,
-        manualDuration: manualDuration,
-        manualSafetyTime: manualSafetyTime,
-      ),
-    );
+    widget.onSave(configuration);
+    widget.onModeChanged(mode);
+    widget.onValve2Changed(valve2Mode);
+    widget.onFrequencyChanged(frequencyDays.toString());
   }
 
   @override
@@ -4669,17 +5213,19 @@ class _IrrigationControlMockScreenState
         oldWidget.initialValve2Mode != widget.initialValve2Mode ||
         oldWidget.initialFrequency != widget.initialFrequency ||
         oldWidget.initialScheduleTimes != widget.initialScheduleTimes ||
+        oldWidget.programmedConfiguration != widget.programmedConfiguration ||
+        oldWidget.intelligentConfiguration != widget.intelligentConfiguration ||
         oldWidget.initialManualAutomaticStop !=
             widget.initialManualAutomaticStop ||
         oldWidget.initialManualDuration != widget.initialManualDuration ||
         oldWidget.initialManualSafetyTime != widget.initialManualSafetyTime) {
       mode = widget.initialMode;
-      valve2Mode = widget.initialValve2Mode;
+      valve2Mode = _valve2DisplayName;
       frequencyDays = int.tryParse(widget.initialFrequency) ?? 1;
       manualAutomaticStop = widget.initialManualAutomaticStop;
       manualDuration = widget.initialManualDuration;
       manualSafetyTime = widget.initialManualSafetyTime;
-      _loadScheduleTimes(widget.initialScheduleTimes);
+      _loadModeConfiguration(mode);
       hasUnsavedChanges = false;
       savePulseController.stop();
       savePulseController.reset();
@@ -4741,8 +5287,8 @@ class _IrrigationControlMockScreenState
               ),
               const SizedBox(height: 16),
               if (mode == 'Manual') _buildManualControlV2(),
-              if (mode == 'Programado') _buildProgrammedControlV3(),
-              if (mode == 'Inteligente') _buildIntelligentControlV4(),
+              if (mode == 'Programado' || mode == 'Inteligente')
+                _buildProgrammedControlV3(),
               const SizedBox(height: 18),
               SizedBox(
                 width: double.infinity,
@@ -4777,14 +5323,6 @@ class _IrrigationControlMockScreenState
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _ManualValve2ControlCard(
-          valve2Mode: valve2Mode,
-          onValve2Changed: (value) {
-            setState(() => valve2Mode = value);
-            markChanged();
-          },
-        ),
-        const SizedBox(height: 12),
         _buildManualSafetyControl(),
         const SizedBox(height: 12),
         const Text(
@@ -4796,7 +5334,11 @@ class _IrrigationControlMockScreenState
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             FilledButton.icon(
-              onPressed: widget.esp32Online && widget.waterAvailable
+              onPressed:
+                  widget.esp32Online &&
+                      widget.esp32ConsecutiveFailures == 0 &&
+                      widget.waterAvailable &&
+                      !hasUnsavedChanges
                   ? () => widget.onManualCommand(1)
                   : null,
               icon: const Icon(Icons.water_drop),
@@ -4807,7 +5349,11 @@ class _IrrigationControlMockScreenState
             ),
             const SizedBox(height: 10),
             FilledButton.icon(
-              onPressed: widget.esp32Online && widget.waterAvailable
+              onPressed:
+                  widget.esp32Online &&
+                      widget.esp32ConsecutiveFailures == 0 &&
+                      widget.waterAvailable &&
+                      !hasUnsavedChanges
                   ? () => widget.onManualCommand(2)
                   : null,
               icon: const Icon(Icons.water_drop),
@@ -4915,13 +5461,7 @@ class _IrrigationControlMockScreenState
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _ManualValve2ControlCard(
-          valve2Mode: valve2Mode,
-          onValve2Changed: (value) {
-            setState(() => valve2Mode = value);
-            widget.onValve2Changed(value);
-          },
-        ),
+        _ManualValve2ControlCard(valve2Mode: valve2Mode),
         const SizedBox(height: 12),
         const Text(
           'O modo manual não possui programação automática.',
@@ -5086,141 +5626,165 @@ class _IrrigationControlMockScreenState
     ],
   );
 
+  String _nextControlTime() {
+    final hour = (12 + times.length) % 24;
+    return '${hour.toString().padLeft(2, '0')}:00';
+  }
+
   Widget _buildProgrammedControlV3() => _WizardCard(
     icon: Icons.schedule_rounded,
+    headerAction: mode == 'Inteligente'
+        ? IconButton(
+            tooltip: isEditingIntelligent
+                ? 'Concluir edição'
+                : 'Editar configuração inteligente',
+            onPressed: () =>
+                setState(() => isEditingIntelligent = !isEditingIntelligent),
+            icon: Icon(
+              isEditingIntelligent ? Icons.check_rounded : Icons.edit_outlined,
+              color: _green,
+            ),
+          )
+        : null,
     title: 'Programação de regas',
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _ValveVerticalSummary(
-          valve2Mode: valve2Mode,
-          onEdit: _editIntelligentValve2,
-        ),
-        const SizedBox(height: 14),
-        _buildFrequencySelector(),
-        const SizedBox(height: 12),
-        Row(
+    child: IgnorePointer(
+      ignoring: mode == 'Inteligente' && !isEditingIntelligent,
+      child: Opacity(
+        opacity: mode == 'Inteligente' && !isEditingIntelligent ? .58 : 1,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Regas por dia',
-              style: TextStyle(fontWeight: FontWeight.w700),
+            _ValveVerticalSummary(valve2Mode: valve2Mode),
+            const SizedBox(height: 14),
+            _buildFrequencySelector(),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                const Text(
+                  'Regas por dia',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                const Spacer(),
+                IconButton(
+                  onPressed: times.length <= 1
+                      ? null
+                      : () {
+                          setState(() {
+                            times.removeLast();
+                            timeDurations.removeLast();
+                            timeValves.removeLast();
+                            timeFinishModes.removeLast();
+                            timeSoilTriggers.removeLast();
+                            timeSoilTargets.removeLast();
+                          });
+                          markChanged();
+                        },
+                  icon: const Icon(Icons.remove_circle_outline),
+                ),
+                Text(
+                  '${times.length}',
+                  style: const TextStyle(
+                    color: _green,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                IconButton(
+                  onPressed: times.length >= 6
+                      ? null
+                      : () {
+                          setState(() {
+                            times.add(_nextControlTime());
+                            timeDurations.add(30);
+                            timeValves.add('valve_2');
+                            timeFinishModes.add('duration');
+                            timeSoilTriggers.add(35);
+                            timeSoilTargets.add(50);
+                          });
+                          markChanged();
+                        },
+                  icon: const Icon(Icons.add_circle_outline),
+                ),
+              ],
             ),
-            const Spacer(),
-            IconButton(
-              onPressed: times.length <= 1
-                  ? null
-                  : () {
-                      setState(() {
-                        times.removeLast();
-                        timeDurations.removeLast();
-                        timeValves.removeLast();
-                        timeFinishModes.removeLast();
-                        timeSoilTriggers.removeLast();
-                        timeSoilTargets.removeLast();
-                      });
-                      markChanged();
-                    },
-              icon: const Icon(Icons.remove_circle_outline),
+            ...List.generate(
+              times.length,
+              (index) => _buildControlTimeRow(index),
             ),
-            Text(
-              '${times.length}',
-              style: const TextStyle(
-                color: _green,
-                fontWeight: FontWeight.w800,
+            if (mode == '__legacy_global_finish_mode__') ...[
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: target,
+                decoration: const InputDecoration(
+                  labelText: 'Finalizar cada rega por',
+                  border: OutlineInputBorder(),
+                ),
+                items: const [
+                  DropdownMenuItem(value: 'Duração', child: Text('Duração')),
+                  DropdownMenuItem(
+                    value: 'Umidade',
+                    child: Text('Umidade do solo'),
+                  ),
+                ],
+                onChanged: (value) {
+                  setState(() => target = value ?? target);
+                  markChanged();
+                },
               ),
-            ),
-            IconButton(
-              onPressed: times.length >= 6
-                  ? null
-                  : () {
-                      setState(() {
-                        times.add('12:00');
-                        timeDurations.add(30);
-                        timeValves.add('valve_2');
-                        timeFinishModes.add('duration');
-                        timeSoilTriggers.add(35);
-                        timeSoilTargets.add(50);
-                      });
-                      markChanged();
-                    },
-              icon: const Icon(Icons.add_circle_outline),
-            ),
+              const SizedBox(height: 12),
+              if (target == 'Umidade') ...[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text('Iniciar irrigação abaixo de'),
+                    Text(
+                      '${moisture.round()}%',
+                      style: const TextStyle(
+                        color: _green,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ],
+                ),
+                Slider(
+                  value: moisture,
+                  min: 10,
+                  max: 80,
+                  divisions: 70,
+                  activeColor: _green,
+                  onChanged: (value) {
+                    setState(() => moisture = value);
+                    markChanged();
+                  },
+                ),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text('Finalizar ao atingir'),
+                    Text(
+                      '${targetMoisture.round()}%',
+                      style: const TextStyle(
+                        color: _green,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ],
+                ),
+                Slider(
+                  value: targetMoisture,
+                  min: 20,
+                  max: 95,
+                  divisions: 75,
+                  activeColor: _green,
+                  onChanged: (value) {
+                    setState(() => targetMoisture = value);
+                    markChanged();
+                  },
+                ),
+              ],
+            ],
           ],
         ),
-        ...List.generate(times.length, (index) => _buildControlTimeRow(index)),
-        if (mode == '__legacy_global_finish_mode__') ...[
-          const SizedBox(height: 12),
-          DropdownButtonFormField<String>(
-            initialValue: target,
-            decoration: const InputDecoration(
-              labelText: 'Finalizar cada rega por',
-              border: OutlineInputBorder(),
-            ),
-            items: const [
-              DropdownMenuItem(value: 'Duração', child: Text('Duração')),
-              DropdownMenuItem(
-                value: 'Umidade',
-                child: Text('Umidade do solo'),
-              ),
-            ],
-            onChanged: (value) {
-              setState(() => target = value ?? target);
-              markChanged();
-            },
-          ),
-          const SizedBox(height: 12),
-          if (target == 'Umidade') ...[
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text('Iniciar irrigação abaixo de'),
-                Text(
-                  '${moisture.round()}%',
-                  style: const TextStyle(
-                    color: _green,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ],
-            ),
-            Slider(
-              value: moisture,
-              min: 10,
-              max: 80,
-              divisions: 70,
-              activeColor: _green,
-              onChanged: (value) {
-                setState(() => moisture = value);
-                markChanged();
-              },
-            ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text('Finalizar ao atingir'),
-                Text(
-                  '${targetMoisture.round()}%',
-                  style: const TextStyle(
-                    color: _green,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ],
-            ),
-            Slider(
-              value: targetMoisture,
-              min: 20,
-              max: 95,
-              divisions: 75,
-              activeColor: _green,
-              onChanged: (value) {
-                setState(() => targetMoisture = value);
-                markChanged();
-              },
-            ),
-          ],
-        ],
-      ],
+      ),
     ),
   );
 
@@ -5318,7 +5882,7 @@ class _IrrigationControlMockScreenState
         OutlinedButton.icon(
           onPressed: times.length >= 6
               ? null
-              : () => setState(() => times.add('12:00')),
+              : () => setState(() => times.add(_nextControlTime())),
           icon: const Icon(Icons.add),
           label: const Text('Adicionar horário'),
         ),
@@ -5386,6 +5950,7 @@ class _IrrigationControlMockScreenState
     ),
   );
 
+  // ignore: unused_element
   Widget _buildIntelligentControlV4() => _WizardCard(
     icon: Icons.auto_awesome,
     title: 'Configuração sugerida pela IA',
@@ -5412,24 +5977,12 @@ class _IrrigationControlMockScreenState
         ),
         const SizedBox(height: 6),
         const Text(
-          'Sugestão atual: gotejamento por 30 segundos abaixo de 35% de umidade.',
+          'Sugestão atual: inundação por 30 segundos abaixo de 35% de umidade.',
           style: TextStyle(fontWeight: FontWeight.w700),
         ),
         const SizedBox(height: 14),
         const _ValveDescription(label: 'Válvula 1', value: 'Nebulização'),
-        Row(
-          children: [
-            Expanded(
-              child: _ValveDescription(label: 'Válvula 2', value: valve2Mode),
-            ),
-            IconButton(
-              visualDensity: VisualDensity.compact,
-              onPressed: isEditingIntelligent ? _editIntelligentValve2 : null,
-              tooltip: 'Editar Válvula 2',
-              icon: const Icon(Icons.edit_outlined, color: _green, size: 20),
-            ),
-          ],
-        ),
+        const _ValveDescription(label: 'Válvula 2', value: _valve2DisplayName),
         const SizedBox(height: 14),
         IgnorePointer(
           ignoring: !isEditingIntelligent,
@@ -5475,42 +6028,12 @@ class _IrrigationControlMockScreenState
         ),
         const SizedBox(height: 6),
         const Text(
-          'Sugestão atual: gotejamento por 30 segundos abaixo de 35% de umidade.',
+          'Sugestão atual: inundação por 30 segundos abaixo de 35% de umidade.',
           style: TextStyle(fontWeight: FontWeight.w700),
         ),
         const SizedBox(height: 14),
-        Row(
-          children: [
-            const Expanded(
-              child: _ValveDescription(
-                label: 'Válvula 1',
-                value: 'Nebulização',
-              ),
-            ),
-            Expanded(
-              child: Row(
-                children: [
-                  Expanded(
-                    child: _ValveDescription(
-                      label: 'Válvula 2',
-                      value: valve2Mode,
-                    ),
-                  ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _editIntelligentValve2,
-                    tooltip: 'Editar Válvula 2',
-                    icon: const Icon(
-                      Icons.edit_outlined,
-                      color: _green,
-                      size: 20,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+        const _ValveDescription(label: 'Válvula 1', value: 'Nebulização'),
+        const _ValveDescription(label: 'Válvula 2', value: _valve2DisplayName),
         const SizedBox(height: 14),
         IgnorePointer(
           ignoring: !isEditingIntelligent,
@@ -5560,7 +6083,7 @@ class _IrrigationControlMockScreenState
                 ? null
                 : () {
                     setState(() {
-                      times.add('12:00');
+                      times.add(_nextControlTime());
                       timeDurations.add(30);
                       timeValves.add('valve_2');
                       timeFinishModes.add('duration');
@@ -5669,7 +6192,7 @@ class _IrrigationControlMockScreenState
           IconButton(
             onPressed: times.length >= 6
                 ? null
-                : () => setState(() => times.add('12:00')),
+                : () => setState(() => times.add(_nextControlTime())),
             icon: const Icon(Icons.add_circle_outline),
           ),
         ],
@@ -5783,41 +6306,12 @@ class _IrrigationControlMockScreenState
           ],
         ),
         const Text(
-          'Sugestão atual: gotejamento por 30 segundos abaixo de 35% de umidade.',
+          'Sugestão atual: inundação por 30 segundos abaixo de 35% de umidade.',
           style: TextStyle(fontWeight: FontWeight.w700),
         ),
         const SizedBox(height: 14),
-        Row(
-          children: [
-            const Expanded(
-              child: _ValveDescription(
-                label: 'Válvula 1',
-                value: 'Nebulização',
-              ),
-            ),
-            Expanded(
-              child: Row(
-                children: [
-                  Expanded(
-                    child: _ValveDescription(
-                      label: 'Válvula 2',
-                      value: valve2Mode,
-                    ),
-                  ),
-                  IconButton(
-                    onPressed: _editIntelligentValve2,
-                    tooltip: 'Editar Válvula 2',
-                    icon: const Icon(
-                      Icons.edit_outlined,
-                      color: _green,
-                      size: 20,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+        const _ValveDescription(label: 'Válvula 1', value: 'Nebulização'),
+        const _ValveDescription(label: 'Válvula 2', value: _valve2DisplayName),
         const SizedBox(height: 14),
         IgnorePointer(
           ignoring: !isEditingIntelligent,
@@ -5830,48 +6324,12 @@ class _IrrigationControlMockScreenState
     ),
   );
 
-  Future<void> _editIntelligentValve2() async {
-    final selected = await showDialog<String>(
-      context: context,
-      builder: (context) => SimpleDialog(
-        title: const Text('Escolha a Válvula 2'),
-        children: [
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 'Gotejamento'),
-            child: const Text('Gotejamento'),
-          ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, 'Microaspersão'),
-            child: const Text('Microaspersão'),
-          ),
-        ],
-      ),
-    );
-    if (selected == null) return;
-    setState(() => valve2Mode = selected);
-    markChanged();
-  }
-
   Widget _buildIntelligentFields() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       const _ValveDescription(label: 'Válvula 1', value: 'Nebulização'),
       const SizedBox(height: 10),
-      DropdownButtonFormField<String>(
-        initialValue: valve2Mode,
-        decoration: const InputDecoration(
-          labelText: 'Válvula 2',
-          border: OutlineInputBorder(),
-        ),
-        items: const [
-          DropdownMenuItem(value: 'Gotejamento', child: Text('Gotejamento')),
-          DropdownMenuItem(
-            value: 'Microaspersão',
-            child: Text('Microaspersão'),
-          ),
-        ],
-        onChanged: (value) => setState(() => valve2Mode = value ?? valve2Mode),
-      ),
+      const _ValveDescription(label: 'Válvula 2', value: _valve2DisplayName),
       const SizedBox(height: 14),
       Row(
         children: [
@@ -5893,7 +6351,7 @@ class _IrrigationControlMockScreenState
           IconButton(
             onPressed: times.length >= 6
                 ? null
-                : () => setState(() => times.add('12:00')),
+                : () => setState(() => times.add(_nextControlTime())),
             icon: const Icon(Icons.add_circle_outline),
           ),
         ],
@@ -6047,19 +6505,10 @@ class _IrrigationControlMockScreenState
   );
 }
 
-class IrrigationMockScreen extends StatelessWidget {
-  const IrrigationMockScreen({super.key});
-  @override
-  Widget build(BuildContext context) => const _SimpleMockPage(
-    title: 'Config. de irrigação',
-    icon: Icons.water_drop_outlined,
-    message: 'Configure os modos manual, programado e automático.',
-  );
-}
-
 class PlantInfoMockScreen extends StatefulWidget {
   const PlantInfoMockScreen({
     required this.plantName,
+    this.plantLightIdeal = 60,
     required this.irrigationMode,
     this.plantId,
     this.notificationStore,
@@ -6074,6 +6523,7 @@ class PlantInfoMockScreen extends StatefulWidget {
     super.key,
   });
   final String plantName;
+  final double plantLightIdeal;
   final String irrigationMode;
   final String? plantId;
   final SupabaseNotificationStore? notificationStore;
@@ -6096,20 +6546,42 @@ class _PlantInfoMockScreenState extends State<PlantInfoMockScreen> {
       'Sugest\u00e3o de nebuliza\u00e7\u00e3o';
   final notificationSettings = <String, bool>{
     '\u0049rriga\u00e7\u00e3o realizada': true,
-    'Luminosidade excedente': true,
-    'Luminosidade insuficiente': true,
-    'Estresse t\u00e9rmico': true,
-    'Solo seco \u2014 hora de regar': true,
+    'Luminosidade excedente': false,
+    'Luminosidade insuficiente': false,
+    'Estresse t\u00e9rmico': false,
+    'Solo seco \u2014 hora de regar': false,
     'Sugest\u00e3o de nebuliza\u00e7\u00e3o': false,
     'Confirma\u00e7\u00e3o de fim de rega manual': true,
     'Trava de seguran\u00e7a (watchdog)': true,
   };
   double lightLimit = 80;
+  double insufficientLightLimit = 100;
   double thermalLimit = 30;
   double drySoilLimit = 35;
   double dryAirLimit = 35;
+  bool _notificationsLoading = true;
+
+  int _lightPercentToLux(double value) =>
+      (value / 100 * _MockAppShellState._configuredVemlMaxLux).round();
+
+  int get _insufficientLightLux =>
+      _lightPercentToLux(widget.plantLightIdeal * insufficientLightLimit / 100);
 
   bool get isManualMode => widget.irrigationMode == 'Manual';
+
+  String? _notificationSubtitle(String label) {
+    if (label == 'Luminosidade insuficiente') {
+      return 'Usa o valor ideal da planta. Alertas bloqueados das 17:00 às 05:00.';
+    }
+    if (label == 'Luminosidade excedente') {
+      return 'Alertas bloqueados das 17:00 às 05:00.';
+    }
+    if ((label == _drySoilNotificationKey || label == _dryAirNotificationKey) &&
+        !isManualMode) {
+      return 'Disponível somente no modo manual';
+    }
+    return null;
+  }
 
   Future<void> _changeWifiConnection() async {
     final baseUrl = widget.esp32BaseUrl;
@@ -6209,28 +6681,36 @@ class _PlantInfoMockScreenState extends State<PlantInfoMockScreen> {
   @override
   void initState() {
     super.initState();
-    _loadNotificationPreferences();
+    unawaited(
+      _loadNotificationPreferences().catchError((_) {
+        if (mounted) setState(() => _notificationsLoading = false);
+      }),
+    );
   }
 
   Future<void> _loadNotificationPreferences() async {
-    if (widget.plantId == null || widget.notificationStore == null) return;
+    if (widget.plantId == null || widget.notificationStore == null) {
+      if (mounted) setState(() => _notificationsLoading = false);
+      return;
+    }
     final preferences = await widget.notificationStore!.load(widget.plantId!);
     if (!mounted) return;
     setState(() {
-      notificationSettings['IrrigaÃ§Ã£o realizada'] =
+      notificationSettings['Irrigação realizada'] =
           preferences.irrigationCompleted;
       notificationSettings['Luminosidade excedente'] =
           preferences.excessiveLight;
       notificationSettings['Luminosidade insuficiente'] =
           preferences.insufficientLight;
-      notificationSettings['Estresse tÃ©rmico'] = preferences.thermalStress;
-      notificationSettings['Solo seco â€” hora de regar'] = preferences.drySoil;
-      notificationSettings['SugestÃ£o de nebulizaÃ§Ã£o'] = preferences.dryAir;
-      notificationSettings['ConfirmaÃ§Ã£o de fim de rega manual'] =
+      notificationSettings['Estresse térmico'] = preferences.thermalStress;
+      notificationSettings['Solo seco — hora de regar'] = preferences.drySoil;
+      notificationSettings['Sugestão de nebulização'] = preferences.dryAir;
+      notificationSettings['Confirmação de fim de rega manual'] =
           preferences.manualCompleted;
-      notificationSettings['Trava de seguranÃ§a (watchdog)'] =
+      notificationSettings['Trava de segurança (watchdog)'] =
           preferences.safetyWatchdog;
       lightLimit = preferences.excessiveLightLimit;
+      insufficientLightLimit = preferences.insufficientLightLimit;
       thermalLimit = preferences.thermalMax;
       drySoilLimit = preferences.drySoilLimit;
       dryAirLimit = preferences.dryAirLimit;
@@ -6267,6 +6747,7 @@ class _PlantInfoMockScreenState extends State<PlantInfoMockScreen> {
         notificationSettings[_drySoilNotificationKey] = false;
         notificationSettings[_dryAirNotificationKey] = false;
       }
+      _notificationsLoading = false;
     });
   }
 
@@ -6277,12 +6758,12 @@ class _PlantInfoMockScreenState extends State<PlantInfoMockScreen> {
       widget.plantId!,
       PlantNotificationPreferences(
         irrigationCompleted:
-            notificationSettings['IrrigaÃ§Ã£o realizada'] ?? true,
+            notificationSettings['Irrigação realizada'] ?? true,
         excessiveLight: notificationSettings['Luminosidade excedente'] ?? true,
         excessiveLightLimit: lightLimit,
         insufficientLight:
             notificationSettings['Luminosidade insuficiente'] ?? true,
-        thermalStress: notificationSettings['Estresse tÃ©rmico'] ?? true,
+        thermalStress: notificationSettings['Estresse térmico'] ?? true,
         thermalMax: thermalLimit,
         drySoil:
             isManualMode &&
@@ -6293,9 +6774,9 @@ class _PlantInfoMockScreenState extends State<PlantInfoMockScreen> {
             (notificationSettings[_dryAirNotificationKey] ?? false),
         dryAirLimit: dryAirLimit,
         manualCompleted:
-            notificationSettings['ConfirmaÃ§Ã£o de fim de rega manual'] ?? true,
+            notificationSettings['Confirmação de fim de rega manual'] ?? true,
         safetyWatchdog:
-            notificationSettings['Trava de seguranÃ§a (watchdog)'] ?? true,
+            notificationSettings['Trava de segurança (watchdog)'] ?? true,
       ),
     );
   }
@@ -6307,15 +6788,16 @@ class _PlantInfoMockScreenState extends State<PlantInfoMockScreen> {
       PlantNotificationPreferences(
         irrigationCompleted:
             notificationSettings['Irriga\u00e7\u00e3o realizada'] ?? true,
-        excessiveLight: notificationSettings['Luminosidade excedente'] ?? true,
+        excessiveLight: notificationSettings['Luminosidade excedente'] ?? false,
         excessiveLightLimit: lightLimit,
         insufficientLight:
-            notificationSettings['Luminosidade insuficiente'] ?? true,
-        thermalStress: notificationSettings['Estresse t\u00e9rmico'] ?? true,
+            notificationSettings['Luminosidade insuficiente'] ?? false,
+        insufficientLightLimit: insufficientLightLimit,
+        thermalStress: notificationSettings['Estresse t\u00e9rmico'] ?? false,
         thermalMax: thermalLimit,
         drySoil:
             isManualMode &&
-            (notificationSettings[_drySoilNotificationKey] ?? true),
+            (notificationSettings[_drySoilNotificationKey] ?? false),
         drySoilLimit: drySoilLimit,
         dryAir:
             isManualMode &&
@@ -6547,147 +7029,181 @@ class _PlantInfoMockScreenState extends State<PlantInfoMockScreen> {
           icon: Icons.notifications_outlined,
           title: 'Notificações configuráveis',
           child: Column(
-            children: [
-              ...notificationSettings.keys.map(
-                (label) => SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(label),
-                  subtitle: label == 'Luminosidade insuficiente'
-                      ? const Text(
-                          'Usa o valor ideal definido no cadastro da planta',
-                        )
-                      : (label == _drySoilNotificationKey ||
-                                label == _dryAirNotificationKey) &&
-                            !isManualMode
-                      ? const Text('Disponível somente no modo manual')
-                      : null,
-                  value:
-                      (label == _drySoilNotificationKey ||
-                          label == _dryAirNotificationKey)
-                      ? isManualMode && notificationSettings[label]!
-                      : notificationSettings[label]!,
-                  onChanged:
-                      (label == _drySoilNotificationKey ||
-                              label == _dryAirNotificationKey) &&
-                          !isManualMode
-                      ? null
-                      : (value) {
-                          setState(() => notificationSettings[label] = value);
+            children: _notificationsLoading
+                ? [const Center(child: CircularProgressIndicator())]
+                : [
+                    ...notificationSettings.keys.map(
+                      (label) => SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(label),
+                        subtitle: _notificationSubtitle(label) == null
+                            ? null
+                            : Text(_notificationSubtitle(label)!),
+                        value:
+                            (label == _drySoilNotificationKey ||
+                                label == _dryAirNotificationKey)
+                            ? isManualMode && notificationSettings[label]!
+                            : notificationSettings[label]!,
+                        onChanged:
+                            (label == _drySoilNotificationKey ||
+                                    label == _dryAirNotificationKey) &&
+                                !isManualMode
+                            ? null
+                            : (value) {
+                                setState(
+                                  () => notificationSettings[label] = value,
+                                );
+                                _persistNotificationSettings();
+                              },
+                      ),
+                    ),
+                    if (isManualMode &&
+                        notificationSettings[_drySoilNotificationKey] ==
+                            true) ...[
+                      const Divider(),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'Alertar umidade abaixo de',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text('${drySoilLimit.round()}%'),
+                        ],
+                      ),
+                      Slider(
+                        value: drySoilLimit,
+                        min: 10,
+                        max: 80,
+                        divisions: 70,
+                        activeColor: _green,
+                        onChanged: (value) {
+                          setState(() => drySoilLimit = value);
                           _persistNotificationSettings();
                         },
-                ),
-              ),
-              if (isManualMode &&
-                  notificationSettings[_drySoilNotificationKey] == true) ...[
-                const Divider(),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        'Alertar umidade abaixo de',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
                       ),
-                    ),
-                    Text('${drySoilLimit.round()}%'),
-                  ],
-                ),
-                Slider(
-                  value: drySoilLimit,
-                  min: 10,
-                  max: 80,
-                  divisions: 70,
-                  activeColor: _green,
-                  onChanged: (value) {
-                    setState(() => drySoilLimit = value);
-                    _persistNotificationSettings();
-                  },
-                ),
-              ],
-              if (isManualMode &&
-                  notificationSettings[_dryAirNotificationKey] == true) ...[
-                const Divider(),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        'Alertar umidade do ar abaixo de',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                    ],
+                    if (isManualMode &&
+                        notificationSettings[_dryAirNotificationKey] ==
+                            true) ...[
+                      const Divider(),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'Alertar umidade do ar abaixo de',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text('${dryAirLimit.round()}%'),
+                        ],
                       ),
-                    ),
-                    Text('${dryAirLimit.round()}%'),
-                  ],
-                ),
-                Slider(
-                  value: dryAirLimit,
-                  min: 10,
-                  max: 90,
-                  divisions: 80,
-                  activeColor: _green,
-                  onChanged: (value) {
-                    setState(() => dryAirLimit = value);
-                    _persistNotificationSettings();
-                  },
-                ),
-              ],
-              if (notificationSettings['Estresse t\u00e9rmico'] == true) ...[
-                const Divider(),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        'Limite de temperatura',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                      Slider(
+                        value: dryAirLimit,
+                        min: 10,
+                        max: 90,
+                        divisions: 80,
+                        activeColor: _green,
+                        onChanged: (value) {
+                          setState(() => dryAirLimit = value);
+                          _persistNotificationSettings();
+                        },
                       ),
-                    ),
-                    Text('${thermalLimit.round()} °C'),
-                  ],
-                ),
-                Slider(
-                  value: thermalLimit,
-                  min: 20,
-                  max: 45,
-                  divisions: 25,
-                  activeColor: _green,
-                  onChanged: (value) {
-                    setState(() => thermalLimit = value);
-                    _persistNotificationSettings();
-                  },
-                ),
-              ],
-              if (notificationSettings['Luminosidade excedente'] == true) ...[
-                const Divider(),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        'Limite máximo de luminosidade',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                    ],
+                    if (notificationSettings['Estresse t\u00e9rmico'] ==
+                        true) ...[
+                      const Divider(),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'Limite de temperatura',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text('${thermalLimit.round()} °C'),
+                        ],
                       ),
-                    ),
-                    Text('${lightLimit.round()}%'),
+                      Slider(
+                        value: thermalLimit,
+                        min: 20,
+                        max: 45,
+                        divisions: 25,
+                        activeColor: _green,
+                        onChanged: (value) {
+                          setState(() => thermalLimit = value);
+                          _persistNotificationSettings();
+                        },
+                      ),
+                    ],
+                    if (notificationSettings['Luminosidade insuficiente'] ==
+                        true) ...[
+                      const Divider(),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'Limite de luminosidade insuficiente',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text(
+                            '${insufficientLightLimit.round()}% do ideal ($_insufficientLightLux lux)',
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: insufficientLightLimit,
+                        min: 0,
+                        max: 100,
+                        divisions: 100,
+                        activeColor: _green,
+                        onChanged: (value) {
+                          setState(() => insufficientLightLimit = value);
+                          _persistNotificationSettings();
+                        },
+                      ),
+                    ],
+                    if (notificationSettings['Luminosidade excedente'] ==
+                        true) ...[
+                      const Divider(),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'Limite máximo de luminosidade',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text(
+                            '${lightLimit.round()}% (${_lightPercentToLux(lightLimit)} lux)',
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: lightLimit,
+                        min: 50,
+                        max: 100,
+                        divisions: 50,
+                        activeColor: _green,
+                        onChanged: (value) {
+                          setState(() => lightLimit = value);
+                          _persistNotificationSettings();
+                        },
+                      ),
+                    ],
                   ],
-                ),
-                Slider(
-                  value: lightLimit,
-                  min: 50,
-                  max: 100,
-                  divisions: 50,
-                  activeColor: _green,
-                  onChanged: (value) {
-                    setState(() => lightLimit = value);
-                    _persistNotificationSettings();
-                  },
-                ),
-              ],
-            ],
           ),
         ),
         const SizedBox(height: 14),
@@ -6734,14 +7250,15 @@ class _PlantInfoMockScreenState extends State<PlantInfoMockScreen> {
   );
 }
 
-class HistoryMockScreen extends StatelessWidget {
-  HistoryMockScreen({
+class HistoryMockScreen extends StatefulWidget {
+  const HistoryMockScreen({
     required this.plantName,
     required this.plants,
     this.plantId,
     this.historyStore,
     this.liveReadings = const [],
     this.liveEvents = const [],
+    this.scrollController,
     required this.onPlantSelected,
     required this.onAddPlant,
     required this.onHistoryCleared,
@@ -6753,10 +7270,78 @@ class HistoryMockScreen extends StatelessWidget {
   final SupabaseHistoryStore? historyStore;
   final List<SensorReadingRecord> liveReadings;
   final List<IrrigationEventRecord> liveEvents;
+  final ScrollController? scrollController;
   final ValueChanged<String> onPlantSelected;
   final VoidCallback onAddPlant;
   final VoidCallback onHistoryCleared;
+
+  @override
+  State<HistoryMockScreen> createState() => _HistoryMockScreenState();
+}
+
+class _HistoryMockScreenState extends State<HistoryMockScreen> {
   final selectedPeriod = ValueNotifier<String>('7 dias');
+  Future<List<SensorReadingRecord>>? _readingsFuture;
+  Future<List<IrrigationEventRecord>>? _eventsFuture;
+  String? _readingsPeriod;
+  String? _eventsPeriod;
+  String? _readingsPlantId;
+  String? _eventsPlantId;
+  int _readingsLiveCount = -1;
+  int _eventsLiveCount = -1;
+
+  String get plantName => widget.plantName;
+  List<String> get plants => widget.plants;
+  String? get plantId => widget.plantId;
+  SupabaseHistoryStore? get historyStore => widget.historyStore;
+  List<SensorReadingRecord> get liveReadings => widget.liveReadings;
+  List<IrrigationEventRecord> get liveEvents => widget.liveEvents;
+  ScrollController? get scrollController => widget.scrollController;
+  ValueChanged<String> get onPlantSelected => widget.onPlantSelected;
+  VoidCallback get onAddPlant => widget.onAddPlant;
+  VoidCallback get onHistoryCleared => widget.onHistoryCleared;
+
+  @override
+  void dispose() {
+    selectedPeriod.dispose();
+    super.dispose();
+  }
+
+  Future<List<SensorReadingRecord>> _readingsFor(String period) {
+    final shouldReload =
+        _readingsFuture == null ||
+        _readingsPeriod != period ||
+        _readingsPlantId != plantId ||
+        _readingsLiveCount != liveReadings.length;
+    if (shouldReload) {
+      _readingsPeriod = period;
+      _readingsPlantId = plantId;
+      _readingsLiveCount = liveReadings.length;
+      _readingsFuture = historyStore!.listReadings(
+        plantId: plantId!,
+        from: DateTime.now().subtract(Duration(days: _periodDays(period))),
+      );
+    }
+    return _readingsFuture!;
+  }
+
+  Future<List<IrrigationEventRecord>> _eventsFor(String period) {
+    final shouldReload =
+        _eventsFuture == null ||
+        _eventsPeriod != period ||
+        _eventsPlantId != plantId ||
+        _eventsLiveCount != liveEvents.length;
+    if (shouldReload) {
+      _eventsPeriod = period;
+      _eventsPlantId = plantId;
+      _eventsLiveCount = liveEvents.length;
+      _eventsFuture = historyStore!.listEvents(
+        plantId: plantId!,
+        from: DateTime.now().subtract(Duration(days: _periodDays(period))),
+      );
+    }
+    return _eventsFuture!;
+  }
 
   Future<void> _confirmClearHistory(BuildContext context) async {
     final confirmed = await showDialog<bool>(
@@ -6800,6 +7385,9 @@ class HistoryMockScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => SingleChildScrollView(
+    key: PageStorageKey<String>('history-scroll-$plantName'),
+    controller: scrollController,
+    primary: false,
     child: Column(
       children: [
         Container(
@@ -6945,27 +7533,30 @@ class HistoryMockScreen extends StatelessWidget {
   );
 
   Widget _buildSensorChart(BuildContext context, [String period = '7 dias']) {
-    // As leituras da sessão já estão disponíveis e devem ser renderizadas
-    // imediatamente, sem recriar um FutureBuilder a cada polling do ESP32.
-    if (liveReadings.isNotEmpty) {
-      return _buildLiveSensorChart(context, period);
-    }
+    // O Supabase é a fonte principal do histórico. Os dados reais da sessão
+    // só aparecem como fallback quando a consulta persistida falha ou ainda
+    // não possui registros.
     if (historyStore == null || plantId == null) {
-      return _buildMockSensorChart();
+      return _historyLoadingCard(
+        'Histórico indisponível sem uma planta salva.',
+      );
     }
     return FutureBuilder<List<SensorReadingRecord>>(
-      future: historyStore!.listReadings(
-        plantId: plantId!,
-        from: DateTime.now().subtract(Duration(days: _periodDays(period))),
-      ),
+      future: _readingsFor(period),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return _historyLoadingCard('Carregando leituras...');
         }
         if (snapshot.hasError) {
+          if (liveReadings.isNotEmpty) {
+            return _buildLiveSensorChart(context, period);
+          }
           return _historyLoadingCard('Não foi possível carregar as leituras.');
         }
-        final readings = snapshot.data ?? const <SensorReadingRecord>[];
+        final now = DateTime.now();
+        final readings = (snapshot.data ?? const <SensorReadingRecord>[])
+            .where((reading) => !reading.recordedAt.toLocal().isAfter(now))
+            .toList();
         if (readings.isEmpty) {
           if (liveReadings.isNotEmpty) {
             return _buildLiveSensorChart(context, period);
@@ -7060,6 +7651,9 @@ class HistoryMockScreen extends StatelessWidget {
     final cutoff = DateTime.now().subtract(Duration(days: _periodDays(period)));
     final readings = liveReadings
         .where((reading) => reading.recordedAt.toLocal().isAfter(cutoff))
+        .where(
+          (reading) => !reading.recordedAt.toLocal().isAfter(DateTime.now()),
+        )
         .toList();
     if (readings.isEmpty) {
       return _historyLoadingCard('Nenhuma leitura no período.');
@@ -7175,50 +7769,20 @@ class HistoryMockScreen extends StatelessWidget {
     );
   }
 
-  Widget _buildMockSensorChart() => Container(
-    padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
-    decoration: BoxDecoration(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(18),
-      boxShadow: const [BoxShadow(color: Color(0x12000000), blurRadius: 6)],
-    ),
-    child: Column(
-      children: [
-        SizedBox(
-          height: 190,
-          width: double.infinity,
-          child: CustomPaint(painter: _HistoryChartPainter()),
-        ),
-        Wrap(
-          spacing: 18,
-          runSpacing: 6,
-          children: const [
-            _ChartLegend(color: Color(0xFF20B978), label: 'Umidade do solo'),
-            _ChartLegend(color: Color(0xFFFFA51B), label: 'Temperatura'),
-            _ChartLegend(color: Color(0xFF287DEB), label: 'Umidade do ar'),
-          ],
-        ),
-      ],
-    ),
-  );
-
   Widget _buildIrrigationEvents([String period = '7 dias']) {
-    if (liveEvents.isNotEmpty) {
-      return _buildLiveIrrigationEvents();
-    }
     if (historyStore == null || plantId == null) {
-      return _buildMockIrrigationEvents();
+      return _historyLoadingCard(
+        'Histórico indisponível sem uma planta salva.',
+      );
     }
     return FutureBuilder<List<IrrigationEventRecord>>(
-      future: historyStore!.listEvents(
-        plantId: plantId!,
-        from: DateTime.now().subtract(Duration(days: _periodDays(period))),
-      ),
+      future: _eventsFor(period),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return _historyLoadingCard('Carregando eventos de irrigação...');
         }
         if (snapshot.hasError) {
+          if (liveEvents.isNotEmpty) return _buildLiveIrrigationEvents();
           return _historyLoadingCard('Não foi possível carregar os eventos.');
         }
         final events = snapshot.data ?? const <IrrigationEventRecord>[];
@@ -7300,60 +7864,6 @@ class HistoryMockScreen extends StatelessWidget {
     ),
   );
 
-  Widget _buildMockIrrigationEvents() => Container(
-    padding: const EdgeInsets.symmetric(vertical: 8),
-    decoration: BoxDecoration(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(18),
-      boxShadow: const [BoxShadow(color: Color(0x12000000), blurRadius: 6)],
-    ),
-    child: const Column(
-      children: [
-        _HistoryEvent(
-          icon: Icons.check,
-          color: Color(0xFF149B68),
-          time: 'Hoje, 07:00',
-          details: 'Valv2   •   Timer   •   45 s',
-          status: 'Concluída',
-          information: [
-            'Data e hora: Hoje, 07:00',
-            'Válvula: Válvula 2',
-            'Origem: Timer',
-            'Duração: 45 segundos',
-            'Status: Concluída',
-          ],
-        ),
-        _HistoryEvent(
-          icon: Icons.check,
-          color: Color(0xFF149B68),
-          time: 'Ontem, 18:00',
-          details: 'Valv2   •   Auto   •   45 s',
-          status: 'Concluída',
-          information: [
-            'Data e hora: Ontem, 18:00',
-            'Válvula: Válvula 2',
-            'Origem: Automático',
-            'Duração: 45 segundos',
-            'Status: Concluída',
-          ],
-        ),
-        _HistoryEvent(
-          icon: Icons.close,
-          color: Colors.redAccent,
-          time: 'Ontem, 12:20',
-          details: 'Valv1   •   Manual',
-          status: 'Cancelada por falta de água',
-          failed: true,
-          information: [
-            'Data e hora: Ontem, 12:20',
-            'Válvula: Válvula 1 — Nebulização',
-            'Origem: Manual',
-            'Status: Cancelada por falta de água',
-          ],
-        ),
-      ],
-    ),
-  );
   Widget _historyLoadingCard(String message) => Container(
     width: double.infinity,
     padding: const EdgeInsets.all(22),
@@ -7437,6 +7947,15 @@ class _LiveHistoryChartPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final chart = Rect.fromLTWH(34, 12, size.width - 58, size.height - 42);
+    final periodDuration = Duration(
+      days: period == '24 h'
+          ? 1
+          : period == '30 dias'
+          ? 30
+          : 7,
+    );
+    final periodEnd = DateTime.now();
+    final periodStart = periodEnd.subtract(periodDuration);
     final gridPaint = Paint()
       ..color = const Color(0xFFE5E9E7)
       ..strokeWidth = 1;
@@ -7492,9 +8011,15 @@ class _LiveHistoryChartPainter extends CustomPainter {
       for (var i = 0; i < readings.length; i++) {
         final current = value(readings[i]);
         if (current == null) continue;
+        final recordedAt = readings[i].recordedAt.toLocal();
+        final elapsed = recordedAt.difference(periodStart).inMilliseconds;
+        final normalizedTime = (elapsed / periodDuration.inMilliseconds).clamp(
+          0.0,
+          1.0,
+        );
         final x = readings.length == 1
-            ? chart.center.dx
-            : chart.left + chart.width * i / (readings.length - 1);
+            ? chart.left + chart.width * normalizedTime
+            : chart.left + chart.width * normalizedTime;
         final normalized = ((current - min) / (max - min)).clamp(0.0, 1.0);
         points.add(Offset(x, chart.bottom - normalized * chart.height));
       }
@@ -7680,6 +8205,7 @@ class _HistoryEvent extends StatelessWidget {
   );
 }
 
+// ignore: unused_element
 class _HistoryChartPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
@@ -7767,39 +8293,4 @@ class _HistoryChartPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
-}
-
-class _SimpleMockPage extends StatelessWidget {
-  const _SimpleMockPage({
-    required this.title,
-    required this.icon,
-    required this.message,
-  });
-  final String title;
-  final IconData icon;
-  final String message;
-  @override
-  Widget build(BuildContext context) => Center(
-    child: Padding(
-      padding: const EdgeInsets.all(28),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(icon, color: _green, size: 64),
-          const SizedBox(height: 18),
-          Text(
-            title,
-            style: Theme.of(context).textTheme.headlineSmall
-                ?.copyWith(color: _greenDark, fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 10),
-          Text(
-            message,
-            textAlign: TextAlign.center,
-            style: const TextStyle(color: Colors.black54, fontSize: 16),
-          ),
-        ],
-      ),
-    ),
-  );
 }

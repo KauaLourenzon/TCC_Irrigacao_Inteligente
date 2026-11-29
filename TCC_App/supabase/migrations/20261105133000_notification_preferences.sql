@@ -26,15 +26,12 @@ create table if not exists public.plant_notification_preferences (
   constraint notification_dry_air_limit_check
     check (dry_air_limit between 0 and 100)
 );
-
 drop trigger if exists plant_notification_preferences_set_updated_at
   on public.plant_notification_preferences;
 create trigger plant_notification_preferences_set_updated_at
 before update on public.plant_notification_preferences
 for each row execute function public.set_updated_at();
-
 alter table public.plant_notification_preferences enable row level security;
-
 create policy plant_notification_preferences_select_own
 on public.plant_notification_preferences
 for select to authenticated
@@ -44,7 +41,6 @@ using (exists (
     and p.user_id = auth.uid()
     and p.deleted_at is null
 ));
-
 create policy plant_notification_preferences_insert_own
 on public.plant_notification_preferences
 for insert to authenticated
@@ -53,7 +49,6 @@ with check (exists (
   where p.id = plant_notification_preferences.plant_id
     and p.user_id = auth.uid()
 ));
-
 create policy plant_notification_preferences_update_own
 on public.plant_notification_preferences
 for update to authenticated
@@ -67,7 +62,6 @@ with check (exists (
   where p.id = plant_notification_preferences.plant_id
     and p.user_id = auth.uid()
 ));
-
 create policy plant_notification_preferences_delete_own
 on public.plant_notification_preferences
 for delete to authenticated

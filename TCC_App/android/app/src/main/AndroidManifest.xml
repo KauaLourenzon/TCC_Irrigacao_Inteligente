@@ -5,7 +5,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <application
-        android:label="irrigacao_inteligente"
+        android:label="Ecoflow"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:usesCleartextTraffic="true">
@@ -36,6 +36,11 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- Mantém o nome do ícone disponível para o plugin de notificações,
+             que o resolve dinamicamente em tempo de execução. -->
+        <meta-data
+            android:name="ecoflowNotificationIcon"
+            android:resource="@drawable/ecoflow_notification_icon" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and
