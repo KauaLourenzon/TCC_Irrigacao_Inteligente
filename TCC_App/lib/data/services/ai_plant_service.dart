@@ -120,10 +120,17 @@ class AiPlantService {
     String? imagePath,
     String? popularName,
     String? scientificName,
+    String potSize = 'small',
   }) async {
+    final normalizedPotSize = switch (potSize) {
+      'medium' => 'medium',
+      'large' => 'large',
+      _ => 'small',
+    };
     final body = <String, dynamic>{
       'popular_name': popularName?.trim(),
       'scientific_name': scientificName?.trim(),
+      'pot_size': normalizedPotSize,
     };
     if (imagePath != null && imagePath.trim().isNotEmpty) {
       final file = File(imagePath);

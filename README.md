@@ -1,158 +1,192 @@
-# Irrigação Inteligente
+# Ecoflow — Irrigação Inteligente
 
-Aplicativo Flutter do TCC para monitoramento e controle de uma planta por meio de um ESP32. O projeto está em fase de protótipo integrado: o app usa autenticação e persistência no Supabase, enquanto o ESP32 oferece a API local para telemetria e comandos.
+Projeto de Trabalho de Conclusão de Curso para monitoramento e controle da irrigação de plantas usando um aplicativo Flutter, Supabase e ESP32.
 
-## Estado atual
+## Visão geral
 
-- A branch de trabalho atual é `master`.
-- O Supabase é obrigatório para entrar no aplicativo e salvar plantas, configurações, histórico e preferências.
-- O usuário de teste atual é `teste@irrigacao.local`; as plantas anteriores foram removidas para reiniciar os testes.
-- A Válvula 1 é apresentada como **Nebulização** e a Válvula 2 é fixa como **Inundação**. Não existe mais editor do nome/modo da Válvula 2.
-- O firmware atual está com `SIMULAR_SENSORES = false` e lê os sensores físicos.
-- Durante os testes de bancada, o potenciômetro ligado à entrada do solo representa temporariamente o sensor de umidade do solo.
+O Ecoflow permite cadastrar plantas, receber recomendações da IA, configurar diferentes modos de irrigação, acompanhar sensores, consultar o histórico e operar o ESP32 pela rede local.
 
-## Contexto do aplicativo
+Principais recursos:
 
-O aplicativo permite cadastrar e acompanhar plantas, configurar cuidados e controlar a irrigação. O fluxo principal é:
+- Cadastro e edição por foto, nome popular ou nome científico.
+- Escolha do tamanho do vaso — pequeno, médio ou grande — usada somente pela IA durante a análise.
+- Identificação com OpenAI e evidências opcionais da Pl@ntNet.
+- Modos Manual, Programado e Inteligente.
+- Persistência de plantas, configurações, histórico e preferências no Supabase.
+- Dashboard, histórico de leituras e eventos.
+- Configuração do Wi-Fi do ESP32 pelo Access Point do dispositivo.
+- Bloqueio de comandos quando o ESP32 está offline, instável ou sem água.
+- Fila offline persistente no ESP32 usando LittleFS.
+- Notificações locais para eventos e alertas.
 
-1. Cadastrar a planta por foto ou por nome popular/científico.
-2. Escolher configurações sugeridas pela IA ou personalizar os cuidados.
-3. Configurar o modo de irrigação: **Manual**, **Programado** ou **Inteligente**.
-4. Configurar a conexão Wi-Fi do ESP32 pelo fluxo de Access Point.
+## Arquitetura
 
-Áreas principais:
+~~~text
+Aplicativo Flutter
+   ├── Supabase Auth, Database e Storage
+   ├── Edge Function identify-plant
+   │      ├── OpenAI
+   │      └── Pl@ntNet (quando configurada)
+   └── API HTTP local do ESP32
+          ├── Sensores físicos
+          ├── Atuadores de irrigação
+          └── Fila offline no LittleFS
+~~~
 
-- **Início:** dashboard com umidade do solo, temperatura, umidade do ar, luminosidade, próxima rega e modo atual.
-- **Controle:** alteração do modo e dos parâmetros da planta selecionada.
-- **Planta:** edição da identificação, configuração do ESP32, notificações e exclusão.
-- **Histórico:** leituras de sensores, eventos de irrigação e gráficos por período.
+O ESP32 não acessa o Supabase diretamente no fluxo principal. O aplicativo lê e grava os dados persistidos no Supabase e conversa com o ESP32 pela API local. O firmware possui suporte a um endpoint de nuvem opcional, desativado por padrão.
 
-O sistema prevê notificações configuráveis de irrigação realizada, luminosidade excedente, estresse térmico, solo seco, clima seco, fim da rega manual e trava de segurança. Alertas críticos — reservatório vazio, corte de emergência, perda de conexão e anomalias dos sensores — serão automáticos e não poderão ser desativados.
+## Estrutura
 
-## Requisitos para desenvolvimento
+~~~text
+TCC_App/
+  lib/                         Aplicativo Flutter
+  android/                     Configuração Android e ícones
+  test/                        Testes automatizados
+  supabase/migrations/         Migrations do banco
+  supabase/functions/          Edge Functions
+  icons/                       Ícones do Ecoflow
 
-Para executar no Android, instale Flutter **3.47.9 ou superior** no canal stable, Android Studio, Android SDK Platform **37**, Build-Tools, Command-line Tools, Platform-Tools, Android Emulator (se necessário), Java/JDK **17** e Git.
+TCC_Firmware_ESP32/
+  Irrigacao_inteligente.ino    Firmware do ESP32
 
-O Visual Studio não é necessário para executar no Android. Ele só é necessário para executar como desktop Windows.
+TODO.txt                      Checklist de testes
+CONTEXTO_PROJETO_CODEX.txt    Contexto técnico
+~~~
 
-```powershell
-flutter doctor
+## Requisitos
+
+- Flutter 3.47.9 ou superior, canal stable.
+- Android Studio, Android SDK Platform 37 e Build-Tools.
+- Java/JDK 17.
+- Git.
+- Arduino IDE com suporte à placa ESP32.
+- Biblioteca ArduinoJson versão 7.
+
+Verifique o ambiente com:
+
+~~~powershell
 flutter doctor -v
-```
+~~~
 
-Se o Flutter não localizar o Android SDK:
+## Executar o aplicativo
 
-```powershell
-flutter config --android-sdk "$env:LOCALAPPDATA\Android\Sdk"
-flutter doctor --android-licenses
-```
-
-## Instalação
-
-```powershell
-git clone <URL_DO_REPOSITORIO>
+~~~powershell
 cd TCC_App
 flutter pub get
-```
+flutter run -d <ID_DO_DISPOSITIVO> `
+  --dart-define=SUPABASE_URL=https://<PROJECT_REF>.supabase.co `
+  --dart-define=SUPABASE_PUBLISHABLE_KEY=<CHAVE_PUBLICAVEL>
+~~~
 
-O comando `flutter pub get` instala todas as dependências declaradas no `pubspec.yaml`, incluindo gerenciamento de estado, rotas, Supabase, HTTP, câmera, permissões, notificações, gráficos, persistência local e conectividade.
+O Flutter não carrega arquivos .env automaticamente. Nunca use uma chave secret ou service_role no aplicativo. Não versione chaves reais no repositório; o arquivo .env.example contém apenas valores de exemplo.
 
-## Executando no Android
+Para limpar os dados locais durante os testes:
 
-```powershell
-flutter emulators
-flutter emulators --launch <ID_DO_EMULADOR>
-flutter devices
-flutter run -d <ID_DO_DISPOSITIVO>
-```
-
-Exemplo:
-
-```powershell
-flutter run -d emulator-5554
-```
-
-Para executar no navegador:
-
-```powershell
-flutter run -d chrome
-```
-
-### Executar conectado ao Supabase
-
-O aplicativo exige o Supabase. Use apenas a chave publicável no aplicativo; nunca use uma chave `secret` ou `service_role` no Flutter.
-
-No PowerShell:
-
-```powershell
-flutter run -d emulator-5554 `
-  --dart-define=SUPABASE_URL=https://tozjqzhuwluzzpnwwhys.supabase.co `
-  --dart-define=SUPABASE_PUBLISHABLE_KEY=SUA_CHAVE_PUBLICAVEL
-```
-
-No PowerShell, a chave pode ser lida de um arquivo `.env` apenas se ela for repassada ao Flutter como `--dart-define`; o Flutter não carrega `.env` automaticamente.
-
-Para trabalhar com migrations pela CLI, o projeto já possui a pasta
-`supabase/` inicializada. A CLI pode ser executada sem instalação global:
-
-```powershell
-npx supabase --version
-npx supabase init
-```
-
-O comando `supabase link` só deve ser executado depois de autenticar a CLI e
-informar o project ref do painel Supabase. Não coloque tokens de acesso no
-repositório.
-
-## Primeiro acesso e dados de teste
-
-No primeiro acesso, o aplicativo abre o processo de cadastro da planta. Com o Supabase configurado, a planta e suas configurações são salvas remotamente para o usuário autenticado. Preferências de interface e alguns estados locais continuam usando `SharedPreferences`.
-
-Para limpar as plantas e reiniciar o teste no emulador Android:
-
-```powershell
+~~~powershell
 adb shell pm clear com.tcc.irrigacao_inteligente
-```
+~~~
 
-Se `adb` não estiver no PATH do Windows:
+## Supabase e IA
 
-```powershell
-& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" shell pm clear com.tcc.irrigacao_inteligente
-```
+As migrations ficam em TCC_App/supabase/migrations/. A Edge Function fica em:
 
-## Comandos úteis
+~~~text
+TCC_App/supabase/functions/identify-plant/index.ts
+~~~
 
-```powershell
+A função recebe a foto e/ou os nomes da planta, além do tamanho do vaso, e chama a OpenAI. Quando configurada, a Pl@ntNet fornece candidatos adicionais para melhorar a identificação.
+
+Configure os segredos apenas no Supabase:
+
+~~~powershell
+npx supabase secrets set OPENAI_API_KEY=<CHAVE_OPENAI>
+npx supabase secrets set PLANTNET_API_KEY=<CHAVE_PLANTNET>
+~~~
+
+Publique a função usando o project ref do projeto:
+
+~~~powershell
+npx supabase functions deploy identify-plant --project-ref <PROJECT_REF>
+~~~
+
+O tamanho do vaso aparece somente no cadastro ou edição da planta. Ele é enviado ao prompt, não é salvo como configuração de irrigação e não aparece no fluxo normal do aplicativo.
+
+## Gerar o APK
+
+~~~powershell
+cd TCC_App
+flutter build apk --release `
+  --build-name=1.0.0 `
+  --build-number=1 `
+  --dart-define=SUPABASE_URL=https://<PROJECT_REF>.supabase.co `
+  --dart-define=SUPABASE_PUBLISHABLE_KEY=<CHAVE_PUBLICAVEL>
+~~~
+
+O APK será gerado em:
+
+~~~text
+build/app/outputs/flutter-apk/app-release.apk
+~~~
+
+O nome exibido no Android é Ecoflow. Os ícones ficam em TCC_App/icons/ e os recursos Android em android/app/src/main/res/. O ícone de notificação é um drawable monocromático transparente separado do ícone principal.
+
+## Firmware e hardware
+
+O firmware está em TCC_Firmware_ESP32/Irrigacao_inteligente.ino.
+
+| Componente | GPIO |
+|---|---:|
+| Bomba | 5 |
+| Válvula 1 — Nebulização | 18 |
+| Válvula 2 — Inundação | 19 |
+| Sensor de umidade do solo | 34 |
+| Boia do reservatório | 27 |
+| I2C SDA | 21 |
+| I2C SCL | 22 |
+
+Sensores:
+
+- BME280 para temperatura, pressão e umidade do ar.
+- VEML7700 para luminosidade.
+- Sensor analógico de umidade do solo no GPIO34.
+- Boia do reservatório no GPIO27.
+
+### Calibração do solo
+
+A conversão atual usa ADC de 12 bits com atenuação ADC_11db:
+
+- ADC seco: 3200 → 0%.
+- ADC molhado: 1400 → 100%.
+
+Esses valores são uma calibração inicial e devem ser validados com o sensor real em condição seca e molhada. Durante a calibração, o firmware imprime temporariamente no Monitor Serial:
+
+~~~text
+Solo ADC: XXXX | umidade: XX.X%
+~~~
+
+Após confirmar os valores reais, essa mensagem de depuração pode ser removida.
+
+### Boia
+
+A boia usa INPUT_PULLUP:
+
+- Contato fechado com GND (LOW) → reservatório vazio.
+- Sem contato (HIGH) → reservatório com água.
+
+O firmware aguarda a estabilização da leitura antes de publicar o estado e corta a irrigação imediatamente quando detecta falta de água.
+
+## Verificação
+
+~~~powershell
+cd TCC_App
 flutter analyze
 flutter test
-flutter clean
-flutter pub get
-.\android\gradlew.bat --stop
-```
+~~~
 
-## Estrutura do projeto
+O firmware deve ser compilado e carregado pela Arduino IDE, com a placa ESP32 e a porta serial corretas selecionadas.
 
-```text
-lib/app/                 # Tema e inicialização
-lib/core/                # Configurações e erros compartilhados
-lib/data/                # Repositórios e serviços
-lib/domain/              # Modelos e contratos de negócio
-lib/features/mock_ui/    # Fluxos e telas simuladas atuais
-android/                 # Configuração Android e Gradle
-ios/                     # Configuração iOS
-test/                    # Testes automatizados
-pubspec.yaml             # Dependências Flutter
-```
+## Limitações conhecidas
 
-## Observações
-
-- A leitura atual do firmware é física: BME280, VEML7700, boia e entrada analógica do solo. O potenciômetro continua sendo usado no lugar do sensor de umidade do solo durante os testes de bancada.
-- A telemetria atual do firmware é feita em intervalos definidos pelas constantes do arquivo `.ino`; confira o valor antes de validar o comportamento temporal.
-- O app reconhece o ESP32 pela API local e bloqueia comandos quando o dispositivo está offline ou o reservatório está sem água.
-- A identificação por IA ainda é representada por opções simuladas, mas o cadastro já permite tirar uma foto ou escolher uma imagem da galeria; a exclusão é feita pelo ícone de lixeira.
-- O app exibe `--` e um aviso amarelo quando o BME280 ou o VEML7700 não estão disponíveis.
-- O gráfico do histórico usa somente leituras reais; sem dados, ele informa que ainda não há leituras.
-- Após o app ficar sem solicitar telemetria, o ESP32 grava telemetria em fila persistente no LittleFS a cada 5 minutos e registra eventos imediatamente. Ao reconectar, o app processa e confirma os itens enviados.
-- No modo manual, o bloco de edição de válvulas foi removido; permanecem somente os comandos de Nebulização e Inundação.
-- No modo programado, cada horário pode terminar por duração ou umidade do solo, e essa escolha deve ser preservada ao salvar e reabrir a tela.
-- Não inclua chaves, senhas ou credenciais no código versionado. Para integrações reais, utilize variáveis de ambiente ou `--dart-define`.
+- A calibração do sensor de umidade depende do modelo do sensor, do substrato e da instalação física.
+- Notificações em segundo plano e telemetria em nuvem contínua não fazem parte do escopo principal desta entrega.
+- O APK release local é destinado a instalação direta para testes e apresentação. Publicação na Play Store exige uma chave de assinatura própria.

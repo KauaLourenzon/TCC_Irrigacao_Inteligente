@@ -34,9 +34,14 @@ instalado:
 
 Observações
 -----------
-- Nesta versão, os sensores BME280 e VEML7700 estão apenas simulados.
-- Por isso, as bibliotecas específicas Adafruit BME280 e Adafruit VEML7700
-  ainda não são necessárias.
+- O firmware utiliza leitura física dos sensores BME280, VEML7700, umidade
+  do solo e boia do reservatório.
+- O BME280 e o VEML7700 são acessados diretamente pelo barramento I2C no
+  código do firmware. Por isso, não é necessário instalar as bibliotecas
+  Adafruit BME280 ou Adafruit VEML7700.
+- O sensor de umidade do solo é lido diretamente pelo ADC do GPIO34 e a boia
+  utiliza o GPIO27 com INPUT_PULLUP.
+- A calibração inicial do solo considera ADC seco = 3200 e ADC molhado = 1400.
 - O firmware utiliza o barramento I2C nos pinos SDA GPIO21 e SCL GPIO22.
 - Se a Arduino IDE solicitar dependências adicionais para o ArduinoJson,
   aceitar a instalação.

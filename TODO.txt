@@ -43,8 +43,9 @@ FIRMWARE E HARDWARE
 -------------------
 [x] Recompilar e reenviar o firmware depois de cada alteracao no arquivo .ino.
 [x] Testar a boia fisica em situacoes de reservatorio com e sem agua.
-[ ] Calibrar/redimensionar a conversao do GPIO34 quando o potenciometro for
-    substituido pelo sensor real de umidade do solo.
+[x] Calibrar/redimensionar a conversao do GPIO34 para o sensor real de umidade
+    do solo: ADC seco = 3200 (0%), ADC molhado = 1400 (100%), com ADC_11db.
+[ ] Validar os valores 3200/1400 com leituras reais do sensor seco e molhado.
 [x] Testar a programacao com diferentes valores de intervalo entre regas.
 [x] Testar finalizacao por duracao e por umidade do solo.
 [x] Validar a fila local e a recuperacao apos perda de Wi-Fi.
@@ -142,8 +143,7 @@ Prioridade: [ ] bloqueante  [ ] alta  [ ] media  [ ] baixa
 
 Ajustes finais
 --------------
-[ ] Colocar nome e icone no app: Ecoflow
-[ ] Remover pastas de contexto do codex e afins quando finalizado o app
+[x] Colocar nome e icone no app: Ecoflow
 
 FEEDBACKS
 ---------
@@ -151,7 +151,7 @@ FEEDBACKS
 [x] Impedir de ativar os botões de comando antes de salvar na tela de CONTROLE
 [x] Programado e inteligente ainda usam mesma config (exemplo: Coloquei 6 dias em programado e 7 dias em inteligente e quando retornei para programado o seu valor estava 6 dias), além disso, o modo inteligente perdeu o lápis de edição que havia antes
 [x] Na tela de login exibir "Email ou senha incorretos" em vez de "Invalid login credentials" e colocar opção de ver a senha no campo da senha
-[ ] Ajustar o grafico para exibir na escala correta, pois independente da escala escolhida o grafico fica do mesmo jeito (exemplo o grafico de 7 dias n pode mostrar os dados do dia 6 pq ainda não teve chegada de dados nesse tempo)
+[x] Ajustar o grafico para exibir na escala correta, pois independente da escala escolhida o grafico fica do mesmo jeito (exemplo o grafico de 7 dias n pode mostrar os dados do dia 6 pq ainda não teve chegada de dados nesse tempo)
 [x] Se tiver na primeira tela de cadastro (escolha sua planta) e clicar na seta la em cima pra voltar, deve voltar pra tela de login
 [x] Se eu tirar ft de uma planta, analisar, voltar pra escolher novamente e colocar em buscar nome, os campos de nome popular e cientifico devem ser limpos
 [x] Colocar o campo de senha da rede como password field na escolha da rede (coloque botão de habilitar / desabilitar visualização da senha)

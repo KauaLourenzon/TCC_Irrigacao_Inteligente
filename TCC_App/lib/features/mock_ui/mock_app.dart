@@ -1732,6 +1732,7 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
   bool manualAutomaticStop = true;
   double manualDuration = 30;
   double manualSafetyTime = 120;
+  String potSize = 'small';
 
   @override
   void initState() {
@@ -2005,13 +2006,14 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
     setState(() {
       aiAnalyzing = true;
       isEditingIntelligent = false;
-      if (wasReanalysis) step = 0;
+      if (wasReanalysis) step = 1;
     });
     try {
       final suggestion = await aiPlantService.diagnosePlant(
         imagePath: imagePath,
         popularName: popularName.isEmpty ? null : popularName,
         scientificName: scientificName.isEmpty ? null : scientificName,
+        potSize: potSize,
       );
       if (!mounted) return;
       setState(() {
@@ -2067,13 +2069,13 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
         irrigationMode = 'Inteligente';
         aiSuggestionAccepted = true;
         aiAnalyzing = false;
-        step = 1;
+        step = 2;
       });
     } catch (error) {
       if (!mounted) return;
       setState(() {
         aiAnalyzing = false;
-        if (wasReanalysis) step = 1;
+        if (wasReanalysis) step = 2;
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Não foi possível analisar a planta: $error')),
@@ -2205,18 +2207,14 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
         );
         return;
       }
+      setState(() => step = 1);
+      return;
+    }
+    if (step == 1) {
       unawaited(_requestAiSuggestion());
       return;
     }
-    if (step == 0 && plantName.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Informe o nome da planta ou selecione uma foto.'),
-        ),
-      );
-      return;
-    }
-    if (widget.skipEspSetup && step == 1) {
+    if (widget.skipEspSetup && step == 2) {
       setState(() => finishingSetup = true);
       try {
         await widget.onConfigurationSaved(configuration);
@@ -2225,7 +2223,7 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
       } finally {
         if (mounted) setState(() => finishingSetup = false);
       }
-    } else if (step < 2) {
+    } else if (!widget.skipEspSetup && step == 2) {
       setState(() => step++);
     } else {
       if (!wifiSaved) {
@@ -2251,20 +2249,24 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final lastStep = widget.skipEspSetup ? 1 : 2;
+    final lastStep = widget.skipEspSetup ? 2 : 3;
     final titles = [
       'Escolha sua planta',
+      'Tamanho do vaso',
       'Cuidados da planta',
       'Conecte o ESP',
     ];
     final descriptions = [
       'Identifique a planta por foto ou informe seus nomes.',
+      'Informe o tamanho do vaso para personalizar a análise da IA.',
       'Aceite a sugestão da IA ou personalize os parâmetros.',
       'Configure a rede e pareie o dispositivo antes de continuar.',
     ];
     final stepContent = step == 0
         ? _buildSelectionContent()
         : step == 1
+        ? _buildPotSizeContent()
+        : step == 2
         ? _buildPlantParameters()
         : _buildEspSetupV2();
     return Scaffold(
@@ -2278,7 +2280,9 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
               Row(
                 children: [
                   IconButton(
-                    onPressed: step == 0
+                    onPressed: aiAnalyzing
+                        ? null
+                        : step == 0
                         ? (widget.onCancel ??
                               () => Supabase.instance.client.auth.signOut())
                         : () => setState(() => step--),
@@ -2300,7 +2304,9 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
                   for (var index = 0; index <= lastStep; index++)
                     Expanded(
                       child: Container(
-                        margin: EdgeInsets.only(right: index == 2 ? 0 : 6),
+                        margin: EdgeInsets.only(
+                          right: index == lastStep ? 0 : 6,
+                        ),
                         height: 6,
                         decoration: BoxDecoration(
                           color: index <= step ? _green : Colors.black12,
@@ -2341,7 +2347,7 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
                       ? null
                       : nextStep,
                   icon: Icon(
-                    step == 2
+                    step == lastStep
                         ? Icons.check_rounded
                         : Icons.arrow_forward_rounded,
                   ),
@@ -2363,153 +2369,177 @@ class _PlantSetupWizardScreenState extends State<PlantSetupWizardScreen> {
     );
   }
 
-  Widget _buildSelectionContent() => aiAnalyzing
-      ? const Center(
-          child: Padding(
-            padding: EdgeInsets.symmetric(vertical: 80),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                CircularProgressIndicator(color: _green),
-                SizedBox(height: 20),
-                Text(
-                  'A IA está analisando sua planta...',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontWeight: FontWeight.w700),
-                ),
-                SizedBox(height: 8),
-                Text(
-                  'Isso pode levar alguns segundos.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.black54),
-                ),
-              ],
-            ),
+  Widget _buildAiAnalysisLoading() => const Center(
+    child: Padding(
+      padding: EdgeInsets.symmetric(vertical: 80),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          CircularProgressIndicator(color: _green),
+          SizedBox(height: 20),
+          Text(
+            'A IA está analisando sua planta...',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontWeight: FontWeight.w700),
           ),
-        )
-      : Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: _ChoiceButton(
-                    label: 'Enviar foto',
-                    icon: Icons.camera_alt_outlined,
-                    selected: photoMode,
-                    onTap: () => setState(() => photoMode = true),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _ChoiceButton(
-                    label: 'Buscar nome',
-                    icon: Icons.search_rounded,
-                    selected: !photoMode,
-                    onTap: _selectPlantByName,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            if (photoMode)
-              InkWell(
-                onTap: selectingPlantImage ? null : _pickPlantImage,
-                borderRadius: BorderRadius.circular(24),
-                child: Container(
-                  height: 210,
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    color: _mint,
-                    borderRadius: BorderRadius.circular(24),
-                    border: Border.all(color: _green.withValues(alpha: .2)),
-                  ),
-                  child: selectingPlantImage
-                      ? const Center(
-                          child: CircularProgressIndicator(color: _green),
-                        )
-                      : selectedPlantImage == null
-                      ? const Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.add_a_photo_outlined,
-                              color: _green,
-                              size: 50,
-                            ),
-                            SizedBox(height: 12),
-                            Text(
-                              'Toque para tirar ou escolher uma foto',
-                              style: TextStyle(
-                                color: _green,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ],
-                        )
-                      : ClipRRect(
-                          borderRadius: BorderRadius.circular(24),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              Image.file(
-                                key: ValueKey(
-                                  'plant-image-$plantImageRevision-${selectedPlantImage!.path}',
-                                ),
-                                File(selectedPlantImage!.path),
-                                fit: BoxFit.cover,
-                              ),
-                              Align(
-                                alignment: Alignment.bottomCenter,
-                                child: Container(
-                                  width: double.infinity,
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 10,
-                                  ),
-                                  color: Colors.black54,
-                                  child: const Text(
-                                    'Foto pronta para identificação',
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(color: Colors.white),
-                                  ),
-                                ),
-                              ),
-                              Positioned(
-                                top: 4,
-                                right: 4,
-                                child: IconButton(
-                                  onPressed: () => setState(() {
-                                    selectedPlantImage = null;
-                                  }),
-                                  tooltip: 'Excluir foto',
-                                  style: IconButton.styleFrom(
-                                    backgroundColor: Colors.transparent,
-                                    foregroundColor: Colors.white,
-                                  ),
-                                  icon: const Icon(Icons.delete_outline),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                ),
+          SizedBox(height: 8),
+          Text(
+            'Isso pode levar alguns segundos.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.black54),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _buildPotSizeContent() => aiAnalyzing
+      ? _buildAiAnalysisLoading()
+      : _WizardCard(
+          icon: Icons.local_florist_outlined,
+          title: 'Tamanho do vaso',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Essa informação será usada somente pela IA para ajustar a recomendação de irrigação.',
+                style: TextStyle(color: Colors.black54),
               ),
-            if (!photoMode) ...[
-              _TextField(
-                label: 'Nome popular',
-                hint: 'Ex.: Manjericão',
-                controller: popularController,
-              ),
-              const SizedBox(height: 14),
-              _TextField(
-                label: 'Nome científico',
-                hint: 'Ex.: Ocimum basilicum',
-                controller: scientificController,
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String>(
+                initialValue: potSize,
+                decoration: const InputDecoration(
+                  labelText: 'Selecione o tamanho do vaso',
+                  border: OutlineInputBorder(),
+                ),
+                items: const [
+                  DropdownMenuItem(value: 'small', child: Text('Pequeno')),
+                  DropdownMenuItem(value: 'medium', child: Text('Médio')),
+                  DropdownMenuItem(value: 'large', child: Text('Grande')),
+                ],
+                onChanged: (value) {
+                  if (value != null) setState(() => potSize = value);
+                },
               ),
             ],
-          ],
+          ),
         );
+
+  Widget _buildSelectionContent() => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Row(
+        children: [
+          Expanded(
+            child: _ChoiceButton(
+              label: 'Enviar foto',
+              icon: Icons.camera_alt_outlined,
+              selected: photoMode,
+              onTap: () => setState(() => photoMode = true),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: _ChoiceButton(
+              label: 'Buscar nome',
+              icon: Icons.search_rounded,
+              selected: !photoMode,
+              onTap: _selectPlantByName,
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 20),
+      if (photoMode)
+        InkWell(
+          onTap: selectingPlantImage ? null : _pickPlantImage,
+          borderRadius: BorderRadius.circular(24),
+          child: Container(
+            height: 210,
+            width: double.infinity,
+            decoration: BoxDecoration(
+              color: _mint,
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: _green.withValues(alpha: .2)),
+            ),
+            child: selectingPlantImage
+                ? const Center(child: CircularProgressIndicator(color: _green))
+                : selectedPlantImage == null
+                ? const Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.add_a_photo_outlined, color: _green, size: 50),
+                      SizedBox(height: 12),
+                      Text(
+                        'Toque para tirar ou escolher uma foto',
+                        style: TextStyle(
+                          color: _green,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  )
+                : ClipRRect(
+                    borderRadius: BorderRadius.circular(24),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Image.file(
+                          key: ValueKey(
+                            'plant-image-$plantImageRevision-${selectedPlantImage!.path}',
+                          ),
+                          File(selectedPlantImage!.path),
+                          fit: BoxFit.cover,
+                        ),
+                        Align(
+                          alignment: Alignment.bottomCenter,
+                          child: Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                            color: Colors.black54,
+                            child: const Text(
+                              'Foto pronta para identificação',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.white),
+                            ),
+                          ),
+                        ),
+                        Positioned(
+                          top: 4,
+                          right: 4,
+                          child: IconButton(
+                            onPressed: () => setState(() {
+                              selectedPlantImage = null;
+                            }),
+                            tooltip: 'Excluir foto',
+                            style: IconButton.styleFrom(
+                              backgroundColor: Colors.transparent,
+                              foregroundColor: Colors.white,
+                            ),
+                            icon: const Icon(Icons.delete_outline),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+          ),
+        ),
+      if (!photoMode) ...[
+        _TextField(
+          label: 'Nome popular',
+          hint: 'Ex.: Manjericão',
+          controller: popularController,
+        ),
+        const SizedBox(height: 14),
+        _TextField(
+          label: 'Nome científico',
+          hint: 'Ex.: Ocimum basilicum',
+          controller: scientificController,
+        ),
+      ],
+    ],
+  );
 
   Widget _buildAiSuggestionCard() {
     final suggestion = aiSuggestion!;

@@ -74,6 +74,17 @@ Para cada horário, escolha livremente entre duration e soil_humidity conforme a
 As sugestões devem ser moderadas, editáveis pelo usuário e adequadas para um protótipo doméstico.
 Responda exclusivamente no JSON definido pelo schema.`;
 
+function normalizePotSize(value: unknown): { key: string; label: string } {
+  switch (value) {
+    case 'medium':
+      return { key: 'medium', label: 'médio' };
+    case 'large':
+      return { key: 'large', label: 'grande' };
+    default:
+      return { key: 'small', label: 'pequeno' };
+  }
+}
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -166,6 +177,7 @@ Deno.serve(async (request) => {
     const imageData = typeof body.image_data === 'string' ? body.image_data : '';
     const popularName = typeof body.popular_name === 'string' ? body.popular_name.trim() : '';
     const scientificName = typeof body.scientific_name === 'string' ? body.scientific_name.trim() : '';
+    const potSize = normalizePotSize(body.pot_size);
 
     if (!imageData && !popularName && !scientificName) {
       return jsonResponse({ error: 'Informe uma foto ou o nome da planta.' }, 400);
@@ -193,6 +205,7 @@ Deno.serve(async (request) => {
         text: [
           popularName ? `Nome popular informado: ${popularName}` : '',
           scientificName ? `Nome científico informado: ${scientificName}` : '',
+          `Tamanho do vaso: ${potSize.label}. Ajuste a quantidade de água, a duração/frequência e os limites de umidade considerando esse tamanho.`,
           plantNetEvidence
             ? `Candidatos retornados pela Pl@ntNet; use-os para conferir a foto:\n${plantNetEvidence}`
             : '',

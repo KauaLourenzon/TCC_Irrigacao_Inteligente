@@ -38,7 +38,15 @@ constexpr uint8_t REG_BME280_DATA = 0xF7;
 // Modulos de rele normalmente sao acionados em nivel LOW.
 constexpr uint8_t RELE_LIGADO = LOW;
 constexpr uint8_t RELE_DESLIGADO = HIGH;
-constexpr uint8_t BOIA_SEM_AGUA = HIGH;
+// A boia usa INPUT_PULLUP: contato fechado com GND significa reservatorio vazio.
+constexpr uint8_t BOIA_SEM_AGUA = LOW;
+
+// Calibracao inicial do sensor analogico de umidade do solo no GPIO34.
+// Sensores capacitivos normalmente retornam um valor ADC maior quando estao
+// secos e menor quando estao umidos. Ajuste estes dois pontos com as leituras
+// reais do seu sensor para refinar o percentual exibido no app.
+constexpr int SOLO_ADC_SECO = 3200;
+constexpr int SOLO_ADC_MOLHADO = 1400;
 
 constexpr bool SIMULAR_SENSORES = false;
 constexpr uint8_t MAX_HORARIOS = 8;
@@ -598,6 +606,13 @@ float lerLuminosidadeVeml7700() {
   return bruto * 0.0576f;
 }
 
+float converterUmidadeSolo(int leituraAdc) {
+  const float percentual =
+      (leituraAdc - SOLO_ADC_SECO) * 100.0f /
+      (SOLO_ADC_MOLHADO - SOLO_ADC_SECO);
+  return constrain(percentual, 0.0f, 100.0f);
+}
+
 void atualizarSensores() {
   if (millis() - ultimaLeitura < INTERVALO_SENSORES_MS) return;
   ultimaLeitura = millis();
@@ -608,8 +623,10 @@ void atualizarSensores() {
     leituras.pressao = 0.0f;
     leituras.umidadeAr = 0.0f;
   }
-  // O potenciometro ocupa temporariamente o lugar do sensor de umidade do solo.
-  leituras.umidadeSolo = analogRead(PIN_SOLO) / 4095.0f * 100.0f;
+  const int leituraSoloAdc = analogRead(PIN_SOLO);
+  leituras.umidadeSolo = converterUmidadeSolo(leituraSoloAdc);
+  Serial.println("Solo ADC: " + String(leituraSoloAdc) +
+      " | umidade: " + String(leituras.umidadeSolo, 1) + "%");
   leituras.luminosidade = veml7700Disponivel
       ? lerLuminosidadeVeml7700()
       : 0.0f;
@@ -1168,6 +1185,8 @@ void setup() {
   pinMode(PIN_SOLO, INPUT);
   pinMode(PIN_BOIA, INPUT_PULLUP);
   analogReadResolution(12);
+  // Permite ler corretamente a faixa de tensao do sensor alimentado em 3,3 V.
+  analogSetPinAttenuation(PIN_SOLO, ADC_11db);
   desligarAtuadores();
 
   Wire.begin(PIN_SDA, PIN_SCL);
