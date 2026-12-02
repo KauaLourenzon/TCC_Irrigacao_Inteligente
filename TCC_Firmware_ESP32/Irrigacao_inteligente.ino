@@ -2,8 +2,6 @@
  * TCC - Irrigacao Inteligente | Firmware inicial ESP32
  *
  * BME280, VEML7700, boia e entrada analogica do solo sao lidos fisicamente.
- * A entrada analogica pode receber um potenciometro durante os testes de
- * bancada.
  *
  * Dependencia: ArduinoJson (versao 7) instalada na Arduino IDE.
  */
@@ -41,12 +39,12 @@ constexpr uint8_t RELE_DESLIGADO = HIGH;
 // A boia usa INPUT_PULLUP: contato fechado com GND significa reservatorio vazio.
 constexpr uint8_t BOIA_SEM_AGUA = LOW;
 
-// Calibracao inicial do sensor analogico de umidade do solo no GPIO34.
-// Sensores capacitivos normalmente retornam um valor ADC maior quando estao
-// secos e menor quando estao umidos. Ajuste estes dois pontos com as leituras
-// reais do seu sensor para refinar o percentual exibido no app.
-constexpr int SOLO_ADC_SECO = 3200;
-constexpr int SOLO_ADC_MOLHADO = 1400;
+// Calibracao do sensor HD-38 no GPIO34.
+// Calibracao provisoria com o HD-38 alimentado em 3,3 V.
+// Leituras iguais ou acima de 2300 representam solo seco (0%).
+// O ponto de solo muito molhado foi definido em 1000.
+constexpr int SOLO_ADC_SECO = 2300;
+constexpr int SOLO_ADC_MOLHADO = 1000;
 
 constexpr bool SIMULAR_SENSORES = false;
 constexpr uint8_t MAX_HORARIOS = 8;
@@ -432,8 +430,9 @@ void cancelarIrrigacao(const String& motivo) {
 }
 
 void processarSegurancaReservatorio() {
-  // O corte dos atuadores usa a leitura bruta para ser imediato. O estado
-  // publicado e o evento esperam 2 s estaveis para evitar ruido da boia.
+  // A boia precisa permanecer no mesmo estado por 2 s antes de alterar a
+  // seguranca. Isso evita que o ruido eletrico do acionamento do rele gere um
+  // falso contato de reservatorio vazio.
   const bool semAguaBruto = digitalRead(PIN_BOIA) == BOIA_SEM_AGUA;
   if (!boiaInicializada) {
     boiaInicializada = true;
@@ -448,7 +447,7 @@ void processarSegurancaReservatorio() {
   }
   leituras.semAgua = boiaEstadoEstavel;
 
-  if (semAguaBruto && irrigacao.ativa) {
+  if (boiaEstadoEstavel && irrigacao.ativa) {
     cancelarIrrigacao("reservatorio_vazio");
   }
   if (boiaEstadoEstavel && !alertaReservatorioAtivo) {
@@ -625,8 +624,6 @@ void atualizarSensores() {
   }
   const int leituraSoloAdc = analogRead(PIN_SOLO);
   leituras.umidadeSolo = converterUmidadeSolo(leituraSoloAdc);
-  Serial.println("Solo ADC: " + String(leituraSoloAdc) +
-      " | umidade: " + String(leituras.umidadeSolo, 1) + "%");
   leituras.luminosidade = veml7700Disponivel
       ? lerLuminosidadeVeml7700()
       : 0.0f;

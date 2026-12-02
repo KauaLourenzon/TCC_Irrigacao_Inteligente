@@ -155,16 +155,12 @@ Sensores:
 
 A conversão atual usa ADC de 12 bits com atenuação ADC_11db:
 
-- ADC seco: 3200 → 0%.
-- ADC molhado: 1400 → 100%.
+- ADC de referência seca provisória: 2300 → 0%. Leituras acima desse valor
+  também são limitadas a 0%.
+- ADC muito molhado: 1000 → 100%.
 
-Esses valores são uma calibração inicial e devem ser validados com o sensor real em condição seca e molhada. Durante a calibração, o firmware imprime temporariamente no Monitor Serial:
-
-~~~text
-Solo ADC: XXXX | umidade: XX.X%
-~~~
-
-Após confirmar os valores reais, essa mensagem de depuração pode ser removida.
+O ponto de 0% ainda deve ser revalidado com uma amostra de solo realmente
+seca e com o sensor inserido sempre na mesma profundidade.
 
 ### Boia
 

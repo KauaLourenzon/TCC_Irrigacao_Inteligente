@@ -41,7 +41,10 @@ Observações
   Adafruit BME280 ou Adafruit VEML7700.
 - O sensor de umidade do solo é lido diretamente pelo ADC do GPIO34 e a boia
   utiliza o GPIO27 com INPUT_PULLUP.
-- A calibração inicial do solo considera ADC seco = 3200 e ADC molhado = 1400.
+- A calibração provisória do HD-38, alimentado em 3,3 V, considera ADC seco
+  = 2300 (0%), com leituras acima desse valor limitadas a 0%, e ADC muito
+  molhado = 1000 (100%). O ponto de 0% ainda deve ser validado com solo
+  realmente seco.
 - O firmware utiliza o barramento I2C nos pinos SDA GPIO21 e SCL GPIO22.
 - Se a Arduino IDE solicitar dependências adicionais para o ArduinoJson,
   aceitar a instalação.

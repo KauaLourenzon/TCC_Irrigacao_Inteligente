@@ -43,9 +43,10 @@ FIRMWARE E HARDWARE
 -------------------
 [x] Recompilar e reenviar o firmware depois de cada alteracao no arquivo .ino.
 [x] Testar a boia fisica em situacoes de reservatorio com e sem agua.
-[x] Calibrar/redimensionar a conversao do GPIO34 para o sensor real de umidade
-    do solo: ADC seco = 3200 (0%), ADC molhado = 1400 (100%), com ADC_11db.
-[ ] Validar os valores 3200/1400 com leituras reais do sensor seco e molhado.
+[x] Calibrar/redimensionar provisoriamente a conversao do GPIO34 para o sensor
+    HD-38 em 3,3 V: ADC seco de referencia = 2300 (0%), ADC muito molhado =
+    1000 (100%), com ADC_11db. Leituras acima de 2300 sao limitadas a 0%.
+[x] Validar o ponto de 0% com um vaso contendo solo realmente seco.
 [x] Testar a programacao com diferentes valores de intervalo entre regas.
 [x] Testar finalizacao por duracao e por umidade do solo.
 [x] Validar a fila local e a recuperacao apos perda de Wi-Fi.
@@ -144,28 +145,3 @@ Prioridade: [ ] bloqueante  [ ] alta  [ ] media  [ ] baixa
 Ajustes finais
 --------------
 [x] Colocar nome e icone no app: Ecoflow
-
-FEEDBACKS
----------
-[x] Quando seta o wifi do esp, o app demora um pouco pra ir pra tela inicial, fazer uma tela de carregamento
-[x] Impedir de ativar os botões de comando antes de salvar na tela de CONTROLE
-[x] Programado e inteligente ainda usam mesma config (exemplo: Coloquei 6 dias em programado e 7 dias em inteligente e quando retornei para programado o seu valor estava 6 dias), além disso, o modo inteligente perdeu o lápis de edição que havia antes
-[x] Na tela de login exibir "Email ou senha incorretos" em vez de "Invalid login credentials" e colocar opção de ver a senha no campo da senha
-[x] Ajustar o grafico para exibir na escala correta, pois independente da escala escolhida o grafico fica do mesmo jeito (exemplo o grafico de 7 dias n pode mostrar os dados do dia 6 pq ainda não teve chegada de dados nesse tempo)
-[x] Se tiver na primeira tela de cadastro (escolha sua planta) e clicar na seta la em cima pra voltar, deve voltar pra tela de login
-[x] Se eu tirar ft de uma planta, analisar, voltar pra escolher novamente e colocar em buscar nome, os campos de nome popular e cientifico devem ser limpos
-[x] Colocar o campo de senha da rede como password field na escolha da rede (coloque botão de habilitar / desabilitar visualização da senha)
-[x] Ao tentar editar campo como umidade no modo inteligente e no modo programado, apareceu esse erro: package: flutter/src/
-material/slider.dart':
-Failed assertion: line 202
-pos 10: 'value >= min &&
-value <= max': Value 0.0 is
-not between minimum 10.0
-and maximum 80.0
-See also: https://
-docs.flutter.dev/testing/
-errors
-[x] Colocar, se possivel, uma foto de exemplo da planta na área da sugestão da IA
-[x] Ajustar espaçamento entre Sugestão da IA e Modelo de irrigação na tela de cuidados da planta
-[x] Não da pra editar a sugestão da IA antes de continuar na tela de cuidados da planta (deve ter um lapis no canto superior direito do bloco que ao pressionar exibe os campos pra editar)
-[x] Se digitar a senha do wifi errado na hora de conectar o esp, ele tenta reconectar infinito, se der erro de reconexão do wifi, volte imediatamente para modo access point e avise no app que o esp nao conseguiu se comunicar, não libere o botão de continuar ate que o ESP tenha finalizado a conexão com o wifi
